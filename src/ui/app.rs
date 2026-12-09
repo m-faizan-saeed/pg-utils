@@ -32,6 +32,45 @@ struct Persisted {
     verify_row_count: bool,
     /// Name of the saved connection used last.
     last_connection: Option<String>,
+    theme: ThemeChoice,
+}
+
+/// Light / dark / follow-the-OS appearance, remembered between runs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum ThemeChoice {
+    Light,
+    Dark,
+    #[default]
+    System,
+}
+
+impl ThemeChoice {
+    const ALL: [Self; 3] = [Self::Light, Self::Dark, Self::System];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Light => "☀ Light",
+            Self::Dark => "🌙 Dark",
+            Self::System => "💻 System",
+        }
+    }
+
+    fn tooltip(self) -> &'static str {
+        match self {
+            Self::Light => "Always use the light theme",
+            Self::Dark => "Always use the dark theme",
+            Self::System => "Follow the operating system's light/dark setting",
+        }
+    }
+
+    fn preference(self) -> egui::ThemePreference {
+        match self {
+            Self::Light => egui::ThemePreference::Light,
+            Self::Dark => egui::ThemePreference::Dark,
+            Self::System => egui::ThemePreference::System,
+        }
+    }
 }
 
 impl Default for Persisted {
@@ -40,6 +79,7 @@ impl Default for Persisted {
             connection: ConnectionParams::default(),
             verify_row_count: true,
             last_connection: None,
+            theme: ThemeChoice::System,
         }
     }
 }
@@ -250,6 +290,7 @@ impl ReorderApp {
             .storage
             .and_then(|s| eframe::get_value(s, eframe::APP_KEY))
             .unwrap_or_default();
+        cc.egui_ctx.set_theme(persisted.theme.preference());
 
         let store_path = startup
             .connections_file
@@ -706,6 +747,19 @@ impl ReorderApp {
     }
 
     // ---- panels -------------------------------------------------------------------
+
+    /// Light / Dark / System buttons (laid out right-to-left by the caller).
+    fn theme_selector(&mut self, ui: &mut Ui) {
+        for choice in ThemeChoice::ALL.into_iter().rev() {
+            let selected = self.persisted.theme == choice;
+            let button = egui::Button::selectable(selected, choice.label());
+            if ui.add(button).on_hover_text(choice.tooltip()).clicked() && !selected {
+                self.persisted.theme = choice;
+                ui.ctx().set_theme(choice.preference());
+            }
+        }
+        ui.label(RichText::new("Theme:").weak());
+    }
 
     fn connection_bar(&mut self, ui: &mut Ui) {
         let editable = matches!(self.conn, ConnState::Disconnected);
@@ -1522,6 +1576,15 @@ impl ReorderApp {
                 Action::AskDelete => {
                     self.delete_request = self.store.connections().first().map(|c| c.name.clone());
                 }
+                Action::Light | Action::Dark => {
+                    let theme = if matches!(action, Action::Light) {
+                        ThemeChoice::Light
+                    } else {
+                        ThemeChoice::Dark
+                    };
+                    self.persisted.theme = theme;
+                    ctx.set_theme(theme.preference());
+                }
             }
             return;
         }
@@ -1607,6 +1670,8 @@ impl eframe::App for ReorderApp {
                             .small()
                             .weak(),
                         );
+                        ui.separator();
+                        self.theme_selector(ui);
                     });
                 });
             });

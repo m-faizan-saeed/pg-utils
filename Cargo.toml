@@ -8,7 +8,10 @@ publish = false
 
 [dependencies]
 # GUI. `glow` (OpenGL) instead of wgpu keeps the binary small; no GTK anywhere.
+# `clipboard` wires Ctrl+C / Ctrl+V / Ctrl+X in text fields to the OS clipboard
+# (arboard on X11/Windows/macOS, smithay-clipboard on Wayland).
 eframe = { version = "0.38", default-features = false, features = [
+    "clipboard",
     "default_fonts",
     "glow",
     "persistence",

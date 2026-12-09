@@ -21,8 +21,8 @@ everything that was attached to the old one.
   entry to Edit, Duplicate or Delete it. See [Saved connections](#saved-connections).
 - **Table explorer**: schemas and base tables from `information_schema.tables`,
   with a search filter.
-- **Column reorderer**: drag-and-drop rows, or use the move-up, move-down,
-  move-to-top and move-to-bottom buttons. Each row shows the original and new
+- **Column reorderer**: drag a row by its body (anywhere left of its buttons),
+  or use the move-up, move-down, move-to-top and move-to-bottom buttons. Each row shows the original and new
   position, the full type (`format_type`), and badges for `PK`, `FK`, `UNIQUE`,
   `NOT NULL`, `IDENTITY`, `DEFAULT` and `GENERATED`. Hover a badge to see the
   constraint or expression behind it.
@@ -40,6 +40,8 @@ everything that was attached to the old one.
   error with its SQLSTATE and the failing script line), and **Execute**. Execute
   opens a confirmation dialog: you must confirm you have a backup and type the
   table name. A running statement can be cancelled.
+- **Theme**: Light, Dark or System (follows the OS setting), chosen in the
+  status bar and remembered between runs.
 
 ## What the generated script does
 

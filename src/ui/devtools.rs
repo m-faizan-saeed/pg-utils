@@ -15,6 +15,8 @@ pub enum Action {
     DryRun,
     Confirm,
     AskDelete,
+    Light,
+    Dark,
 }
 
 pub struct DevScript {
@@ -38,6 +40,8 @@ impl DevScript {
                 "dryrun" => Some(Action::DryRun),
                 "confirm" => Some(Action::Confirm),
                 "askdelete" => Some(Action::AskDelete),
+                "light" => Some(Action::Light),
+                "dark" => Some(Action::Dark),
                 _ => None,
             })
             .collect();

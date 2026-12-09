@@ -3,11 +3,13 @@
 //! Built on egui's drag-and-drop payload API: every row is a drag source
 //! carrying its current position; while a payload is in flight, the insertion
 //! point under the pointer is drawn as a line and applied on release. Rows
-//! also have move buttons for precise / keyboard-free reordering.
+//! also have move buttons for precise / keyboard-free reordering. The drag
+//! area of a row stops short of those buttons, so clicking them never starts
+//! a drag.
 
 use egui::{
-    Align, Color32, CornerRadius, DragAndDrop, Frame, Id, Layout, Margin, RichText, Sense, Stroke,
-    Ui, Vec2, vec2,
+    Align, Color32, CornerRadius, CursorIcon, DragAndDrop, Frame, Id, InnerResponse, LayerId,
+    Layout, Margin, Order, RichText, Sense, Stroke, Ui, UiBuilder, Vec2, emath, vec2,
 };
 
 use crate::model::{ColumnInfo, ConstraintKind, GeneratedKind, IdentityKind, TableMetadata};
@@ -60,7 +62,7 @@ pub fn column_list(ui: &mut Ui, meta: &TableMetadata, order: &mut Vec<usize>) ->
         let id = Id::unique(("reorder-row", &meta.schema, &meta.name, col_idx));
         let dragged = ctx.is_being_dragged(id);
 
-        let inner = ui.dnd_drag_source(id, DraggedRow { from: pos }, |ui| {
+        let inner = drag_source(ui, id, DraggedRow { from: pos }, |ui| {
             row(ui, meta, col, pos, col_idx, n, dragged)
         });
         let rect = inner.response.rect;
@@ -137,6 +139,42 @@ pub fn column_list(ui: &mut Ui, meta: &TableMetadata, order: &mut Vec<usize>) ->
     }
 }
 
+/// Like [`Ui::dnd_drag_source`], but the contents report the x coordinate
+/// where their own interactive widgets begin, and only the part of the row
+/// left of it senses drags. `dnd_drag_source` puts a drag sense over the
+/// whole row on top of its contents, which swallows clicks on buttons.
+fn drag_source<P: Send + Sync + 'static, R>(
+    ui: &mut Ui,
+    id: Id,
+    payload: P,
+    add_contents: impl FnOnce(&mut Ui) -> (R, f32),
+) -> InnerResponse<R> {
+    if ui.ctx().is_being_dragged(id) {
+        DragAndDrop::set_payload(ui.ctx(), payload);
+        // Paint the row on a tooltip layer that follows the pointer.
+        let layer_id = LayerId::new(Order::Tooltip, id);
+        let InnerResponse { inner, response } =
+            ui.scope_builder(UiBuilder::new().layer_id(layer_id), add_contents);
+        if let Some(pointer) = ui.ctx().pointer_interact_pos() {
+            let delta = pointer - response.rect.center();
+            ui.ctx()
+                .transform_layer_shapes(layer_id, emath::TSTransform::from_translation(delta));
+        }
+        InnerResponse::new(inner.0, response)
+    } else {
+        let InnerResponse { inner, response } = ui.scope(add_contents);
+        let (inner, grab_right) = inner;
+        let mut grab = response.rect;
+        grab.max.x = grab_right.clamp(grab.min.x, grab.max.x);
+        let drag = ui
+            .interact(grab, id, Sense::drag())
+            .on_hover_cursor(CursorIcon::Grab);
+        InnerResponse::new(inner, drag | response)
+    }
+}
+
+/// Draws one row; returns the clicked move button (if any) and the x
+/// coordinate where the move buttons start.
 fn row(
     ui: &mut Ui,
     meta: &TableMetadata,
@@ -145,7 +183,7 @@ fn row(
     col_idx: usize,
     n: usize,
     dragged: bool,
-) -> Option<RowAction> {
+) -> (Option<RowAction>, f32) {
     let visuals = ui.visuals().clone();
     let moved = pos != col_idx;
     let accent = visuals.selection.stroke.color;
@@ -163,6 +201,7 @@ fn row(
     };
 
     let mut action = None;
+    let mut buttons_left = f32::INFINITY;
     Frame::new()
         .fill(fill)
         .stroke(stroke)
@@ -225,10 +264,12 @@ fn row(
                     if small(ui, "⏫", pos > 0, "Move to top") {
                         action = Some(RowAction::Top);
                     }
+                    // Leave a small gap so a near miss doesn't start a drag.
+                    buttons_left = ui.min_rect().left() - 4.0;
                 });
             });
         });
-    action
+    (action, buttons_left)
 }
 
 fn badge(ui: &mut Ui, text: &str, color: Color32, tooltip: impl Into<String>) {
@@ -236,7 +277,13 @@ fn badge(ui: &mut Ui, text: &str, color: Color32, tooltip: impl Into<String>) {
     let (bg, fg) = if dark {
         (color.gamma_multiply(0.25), color)
     } else {
-        (color.gamma_multiply(0.15), color.gamma_multiply(0.8))
+        // `gamma_multiply` only fades a colour; on a light background the
+        // text needs to be genuinely darker to stay readable.
+        let darken = |c: u8| (f32::from(c) * 0.5) as u8;
+        (
+            color.gamma_multiply(0.18),
+            Color32::from_rgb(darken(color.r()), darken(color.g()), darken(color.b())),
+        )
     };
     let tooltip = tooltip.into();
     let r = Frame::new()
@@ -321,7 +368,9 @@ fn badges(ui: &mut Ui, meta: &TableMetadata, col: &ColumnInfo) {
 
 #[cfg(test)]
 mod tests {
-    use super::move_item;
+    use super::{column_list, move_item};
+    use crate::model::{ColumnInfo, TableMetadata};
+    use egui::{Event, Id, PointerButton, Pos2, RawInput, Rect, pos2, vec2};
 
     #[test]
     fn move_down_and_up() {
@@ -342,5 +391,119 @@ mod tests {
         assert!(!move_item(&mut v, 9, 0));
         assert!(!move_item(&mut v, 2, 99)); // clamped to "append": last item stays
         assert_eq!(v, [1, 2, 0]);
+    }
+
+    /// Headless harness: renders the list frame by frame with synthetic
+    /// pointer events and returns the resulting order.
+    struct Harness {
+        ctx: egui::Context,
+        meta: TableMetadata,
+        order: Vec<usize>,
+        /// Right edge of the list's `Ui`.
+        right: f32,
+    }
+
+    impl Harness {
+        fn new() -> Self {
+            let mut meta = TableMetadata::empty("public", "t");
+            meta.columns = ["a", "b", "c", "d"]
+                .iter()
+                .zip(1..)
+                .map(|(n, i)| ColumnInfo::simple(i, n, "integer"))
+                .collect();
+            let ctx = egui::Context::default();
+            super::super::configure_fonts(&ctx);
+            let mut h = Self {
+                ctx,
+                meta,
+                order: vec![0, 1, 2, 3],
+                right: 0.0,
+            };
+            h.frame(vec![]);
+            h.frame(vec![]);
+            h
+        }
+
+        fn frame(&mut self, events: Vec<Event>) {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900.0, 400.0))),
+                events,
+                ..Default::default()
+            };
+            let (meta, order, right) = (&self.meta, &mut self.order, &mut self.right);
+            let mut out = self.ctx.run_ui(input, |ui| {
+                *right = ui.max_rect().right();
+                column_list(ui, meta, order);
+            });
+            out.textures_delta.clear();
+        }
+
+        /// Drag (grab) rect of the row showing original column `col_idx`;
+        /// the move buttons start 4 px right of it.
+        fn row_rect(&self, col_idx: usize) -> Rect {
+            let id = Id::unique(("reorder-row", "public", "t", col_idx));
+            self.ctx.read_response(id).expect("row rendered").rect
+        }
+
+        fn press(&mut self, at: Pos2, pressed: bool) {
+            self.frame(vec![
+                Event::PointerMoved(at),
+                Event::PointerButton {
+                    pos: at,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Default::default(),
+                },
+            ]);
+        }
+
+        fn click(&mut self, at: Pos2) {
+            self.frame(vec![Event::PointerMoved(at)]);
+            self.press(at, true);
+            self.press(at, false);
+            // Two passes so `read_response` reflects the new order.
+            self.frame(vec![]);
+            self.frame(vec![]);
+        }
+    }
+
+    #[test]
+    fn move_buttons_click_instead_of_dragging() {
+        let mut h = Harness::new();
+        // Buttons left to right: top, up, down, bottom, 2 px apart, between
+        // the grab area (+4 px gap) and the row frame's margin + stroke (9 px).
+        let right = h.right - 9.0;
+        let button = |r: Rect, i: f32| {
+            let left = r.right() + 4.0;
+            let w = (right - left - 3.0 * 2.0) / 4.0;
+            pos2(left + (w + 2.0) * i + w / 2.0, r.center().y)
+        };
+        let r = h.row_rect(0);
+        h.click(button(r, 3.0));
+        assert_eq!(h.order, [1, 2, 3, 0], "move-to-bottom button must click");
+        assert!(h.ctx.dragged_id().is_none());
+
+        let r = h.row_rect(0);
+        h.click(button(r, 1.0));
+        assert_eq!(h.order, [1, 2, 0, 3], "move-up button must click");
+    }
+
+    #[test]
+    fn dragging_a_row_by_its_body_reorders() {
+        let mut h = Harness::new();
+        let from = h.row_rect(3);
+        let to = h.row_rect(0);
+        let start = pos2(from.left() + 12.0, from.center().y);
+        h.frame(vec![Event::PointerMoved(start)]);
+        h.press(start, true);
+        // Move in steps so egui recognises a drag, ending above row 0's centre.
+        let end = pos2(start.x, to.top() + 2.0);
+        for i in 1..=8 {
+            let p = start + (end - start) * (i as f32 / 8.0);
+            h.frame(vec![Event::PointerMoved(p)]);
+        }
+        h.press(end, false);
+        h.frame(vec![]);
+        assert_eq!(h.order, [3, 0, 1, 2]);
     }
 }
