@@ -1,0 +1,630 @@
+//! Asynchronous PostgreSQL access.
+//!
+//! The UI never touches the database directly. It sends [`DbCommand`]s to a
+//! worker task running on the Tokio runtime and polls [`DbEvent`]s back, so a
+//! slow query can never freeze a frame. Commands are processed one at a time,
+//! in order, on a single connection.
+
+pub mod introspect;
+
+use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::crypto::CryptoProvider;
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
+use serde::{Deserialize, Serialize};
+use tokio::runtime::Handle;
+use tokio::sync::mpsc;
+use tokio_postgres::error::ErrorPosition;
+use tokio_postgres::tls::{MakeTlsConnect, TlsConnect};
+use tokio_postgres::{CancelToken, Client, Connection, NoTls, Socket};
+use tokio_postgres_rustls::MakeRustlsConnect;
+
+use crate::model::{TableMetadata, TableSummary};
+
+/// Oldest server version whose catalogs the introspection queries support.
+pub const MIN_SERVER_VERSION: i32 = 140000;
+
+/// Serialized with libpq's spelling (`disable`, `prefer`, `require`,
+/// `verify-full`); the variant names are accepted too.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SslMode {
+    /// Plain TCP.
+    #[serde(alias = "Disable")]
+    Disable,
+    /// Try TLS, fall back to plain TCP. Certificate not verified (libpq semantics).
+    #[default]
+    #[serde(alias = "Prefer", alias = "allow")]
+    Prefer,
+    /// TLS required. Certificate not verified (libpq semantics).
+    #[serde(alias = "Require", alias = "verify-ca")]
+    Require,
+    /// TLS required, certificate chain and host name verified against the
+    /// Mozilla root store bundled via `webpki-roots`.
+    #[serde(alias = "VerifyFull")]
+    VerifyFull,
+}
+
+impl SslMode {
+    pub const ALL: [SslMode; 4] = [Self::Disable, Self::Prefer, Self::Require, Self::VerifyFull];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Disable => "Disable",
+            Self::Prefer => "Prefer",
+            Self::Require => "Require",
+            Self::VerifyFull => "Verify Full",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Disable => "No encryption.",
+            Self::Prefer => {
+                "Use TLS if the server supports it; the certificate is not verified (like libpq sslmode=prefer)."
+            }
+            Self::Require => {
+                "Always use TLS; the certificate is not verified (like libpq sslmode=require)."
+            }
+            Self::VerifyFull => {
+                "Always use TLS and verify the certificate chain and host name against public CAs (webpki-roots)."
+            }
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ConnectionParams {
+    pub host: String,
+    pub port: u16,
+    pub database: String,
+    pub user: String,
+    /// Never persisted to disk.
+    #[serde(skip)]
+    pub password: String,
+    pub ssl_mode: SslMode,
+}
+
+impl Default for ConnectionParams {
+    fn default() -> Self {
+        Self {
+            host: "localhost".into(),
+            port: 5432,
+            database: "postgres".into(),
+            user: "postgres".into(),
+            password: String::new(),
+            ssl_mode: SslMode::Prefer,
+        }
+    }
+}
+
+impl fmt::Debug for ConnectionParams {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ConnectionParams")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("database", &self.database)
+            .field("user", &self.user)
+            .field("password", &"<redacted>")
+            .field("ssl_mode", &self.ssl_mode)
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerInfo {
+    pub version: String,
+    pub version_num: i32,
+    pub user: String,
+    pub database: String,
+    pub tls: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScriptKind {
+    /// Runs the script; it ends in `ROLLBACK`.
+    DryRun,
+    /// Runs the script for real; it ends in `COMMIT`.
+    Migration,
+}
+
+#[derive(Debug)]
+pub enum DbCommand {
+    Connect(ConnectionParams),
+    Disconnect,
+    ListTables,
+    LoadTable { schema: String, name: String },
+    RunScript { kind: ScriptKind, sql: String },
+}
+
+#[derive(Debug)]
+pub enum DbEvent {
+    Connected(ServerInfo),
+    ConnectFailed(String),
+    /// `Some(reason)` when the connection was lost rather than closed by the user.
+    Disconnected(Option<String>),
+    Tables(Result<Vec<TableSummary>, String>),
+    TableLoaded(Result<Box<TableMetadata>, String>),
+    ScriptFinished {
+        kind: ScriptKind,
+        result: Result<Duration, String>,
+    },
+}
+
+/// Error from the database layer, rendered with all the detail PostgreSQL
+/// provides (SQLSTATE, DETAIL, HINT, CONTEXT, failing line).
+#[derive(Debug)]
+pub enum DbError {
+    Pg(tokio_postgres::Error),
+    Message(String),
+}
+
+impl From<tokio_postgres::Error> for DbError {
+    fn from(e: tokio_postgres::Error) -> Self {
+        Self::Pg(e)
+    }
+}
+
+impl fmt::Display for DbError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Pg(e) => f.write_str(&format_pg_error(e, None)),
+            Self::Message(m) => f.write_str(m),
+        }
+    }
+}
+
+impl std::error::Error for DbError {}
+
+/// Render a driver error. With `sql`, a server-reported error position is
+/// translated into a line number plus the offending line.
+pub fn format_pg_error(e: &tokio_postgres::Error, sql: Option<&str>) -> String {
+    let Some(db) = e.as_db_error() else {
+        // Connection / protocol errors: include the full source chain.
+        let mut msg = e.to_string();
+        let mut source = std::error::Error::source(e);
+        while let Some(s) = source {
+            let text = s.to_string();
+            if !msg.contains(&text) {
+                msg.push_str(": ");
+                msg.push_str(&text);
+            }
+            source = s.source();
+        }
+        return msg;
+    };
+
+    let mut out = format!(
+        "{}: {} (SQLSTATE {})",
+        db.severity(),
+        db.message(),
+        db.code().code()
+    );
+    if let Some(d) = db.detail() {
+        out.push_str(&format!("\nDETAIL: {d}"));
+    }
+    if let Some(h) = db.hint() {
+        out.push_str(&format!("\nHINT: {h}"));
+    }
+    if let Some(w) = db.where_() {
+        out.push_str(&format!("\nCONTEXT: {w}"));
+    }
+    for (label, value) in [
+        ("schema", db.schema()),
+        ("table", db.table()),
+        ("column", db.column()),
+        ("constraint", db.constraint()),
+    ] {
+        if let Some(v) = value {
+            out.push_str(&format!("\n{label}: {v}"));
+        }
+    }
+    if let (Some(ErrorPosition::Original(pos)), Some(sql)) = (db.position(), sql)
+        && let Some((line_no, line)) = line_at_char_position(sql, *pos as usize)
+    {
+        out.push_str(&format!("\nat script line {line_no}: {}", line.trim()));
+    }
+    out
+}
+
+/// 1-based character position -> (1-based line number, line text).
+fn line_at_char_position(text: &str, position: usize) -> Option<(usize, &str)> {
+    let byte = text.char_indices().nth(position.checked_sub(1)?)?.0;
+    let line_no = text[..byte].matches('\n').count() + 1;
+    let start = text[..byte].rfind('\n').map_or(0, |i| i + 1);
+    let end = text[byte..].find('\n').map_or(text.len(), |i| byte + i);
+    Some((line_no, &text[start..end]))
+}
+
+// ---- TLS -----------------------------------------------------------------------
+
+/// Accepts any server certificate but still checks the handshake signatures,
+/// which is what libpq does for `sslmode=prefer|require`: the connection is
+/// encrypted, but not authenticated.
+#[derive(Debug)]
+struct AcceptAnyServerCert(Arc<CryptoProvider>);
+
+impl ServerCertVerifier for AcceptAnyServerCert {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.0.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.0.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.0.signature_verification_algorithms.supported_schemes()
+    }
+}
+
+fn tls_connector(mode: SslMode) -> Result<MakeRustlsConnect, String> {
+    // Explicit provider: never depends on which rustls backend features other
+    // crates in the tree happen to enable. `ring` is chosen over aws-lc-rs
+    // because it builds without CMake/NASM, which keeps static musl and
+    // static-CRT MSVC builds simple. rustls deprecates it only because it
+    // lacks post-quantum key exchange, which PostgreSQL clients don't need.
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let builder = ClientConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("TLS setup failed: {e}"))?;
+    let config = if mode == SslMode::VerifyFull {
+        let roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        builder.with_root_certificates(roots).with_no_client_auth()
+    } else {
+        builder
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(AcceptAnyServerCert(provider)))
+            .with_no_client_auth()
+    };
+    Ok(MakeRustlsConnect::new(config))
+}
+
+/// Cancels the query currently running on the worker's connection.
+#[derive(Clone)]
+enum Canceller {
+    Plain(CancelToken),
+    Tls(CancelToken, MakeRustlsConnect),
+}
+
+impl Canceller {
+    async fn cancel(self) -> Result<(), tokio_postgres::Error> {
+        match self {
+            Self::Plain(token) => token.cancel_query(NoTls).await,
+            Self::Tls(token, tls) => token.cancel_query(tls).await,
+        }
+    }
+}
+
+// ---- worker ----------------------------------------------------------------------
+
+type Notify = Arc<dyn Fn() + Send + Sync>;
+
+/// UI-side handle to the database worker.
+#[derive(Clone)]
+pub struct DbHandle {
+    commands: mpsc::UnboundedSender<DbCommand>,
+    canceller: Arc<Mutex<Option<Canceller>>>,
+    runtime: Handle,
+}
+
+impl DbHandle {
+    pub fn send(&self, command: DbCommand) {
+        // Only fails if the worker is gone (runtime shutting down).
+        let _ = self.commands.send(command);
+    }
+
+    /// Ask the server to cancel the running statement (like Ctrl+C in psql).
+    pub fn cancel_running_query(&self) {
+        let canceller = self.canceller.lock().ok().and_then(|c| c.clone());
+        if let Some(c) = canceller {
+            self.runtime.spawn(async move {
+                let _ = c.cancel().await;
+            });
+        }
+    }
+}
+
+/// Start the worker. `notify` is called after every event so the UI can
+/// repaint (pass `egui::Context::request_repaint`).
+pub fn spawn_worker(
+    runtime: &Handle,
+    notify: impl Fn() + Send + Sync + 'static,
+) -> (DbHandle, mpsc::UnboundedReceiver<DbEvent>) {
+    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+    let (evt_tx, evt_rx) = mpsc::unbounded_channel();
+    let canceller = Arc::new(Mutex::new(None));
+    let worker = Worker {
+        client: None,
+        events: evt_tx,
+        notify: Arc::new(notify),
+        canceller: canceller.clone(),
+        generation: Arc::new(AtomicU64::new(0)),
+    };
+    runtime.spawn(worker.run(cmd_rx));
+    (
+        DbHandle {
+            commands: cmd_tx,
+            canceller,
+            runtime: runtime.clone(),
+        },
+        evt_rx,
+    )
+}
+
+struct Worker {
+    client: Option<Client>,
+    events: mpsc::UnboundedSender<DbEvent>,
+    notify: Notify,
+    canceller: Arc<Mutex<Option<Canceller>>>,
+    /// Incremented on every connect/disconnect so a stale connection task
+    /// can't report the loss of a connection that was already replaced.
+    generation: Arc<AtomicU64>,
+}
+
+impl Worker {
+    fn emit(&self, event: DbEvent) {
+        let _ = self.events.send(event);
+        (self.notify)();
+    }
+
+    async fn run(mut self, mut commands: mpsc::UnboundedReceiver<DbCommand>) {
+        while let Some(command) = commands.recv().await {
+            match command {
+                DbCommand::Connect(params) => self.connect(params).await,
+                DbCommand::Disconnect => {
+                    self.drop_client();
+                    self.emit(DbEvent::Disconnected(None));
+                }
+                DbCommand::ListTables => {
+                    let result = match self.live_client() {
+                        Ok(c) => introspect::list_tables(c).await.map_err(|e| e.to_string()),
+                        Err(e) => Err(e),
+                    };
+                    self.emit(DbEvent::Tables(result));
+                }
+                DbCommand::LoadTable { schema, name } => {
+                    let result = match self.live_client_mut() {
+                        Ok(c) => introspect::load_table(c, &schema, &name)
+                            .await
+                            .map(Box::new)
+                            .map_err(|e| e.to_string()),
+                        Err(e) => Err(e),
+                    };
+                    self.emit(DbEvent::TableLoaded(result));
+                }
+                DbCommand::RunScript { kind, sql } => {
+                    let result = match self.live_client() {
+                        Ok(c) => run_script(c, &sql).await,
+                        Err(e) => Err(e),
+                    };
+                    self.emit(DbEvent::ScriptFinished { kind, result });
+                }
+            }
+        }
+        self.drop_client();
+    }
+
+    fn drop_client(&mut self) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        self.client = None;
+        if let Ok(mut c) = self.canceller.lock() {
+            *c = None;
+        }
+    }
+
+    fn check_alive(&mut self) -> Result<(), String> {
+        match &self.client {
+            None => Err("not connected".into()),
+            Some(c) if c.is_closed() => {
+                self.drop_client();
+                let msg = "the connection to the server was lost".to_owned();
+                self.emit(DbEvent::Disconnected(Some(msg.clone())));
+                Err(msg)
+            }
+            Some(_) => Ok(()),
+        }
+    }
+
+    fn live_client(&mut self) -> Result<&Client, String> {
+        self.check_alive()?;
+        Ok(self.client.as_ref().expect("checked"))
+    }
+
+    fn live_client_mut(&mut self) -> Result<&mut Client, String> {
+        self.check_alive()?;
+        Ok(self.client.as_mut().expect("checked"))
+    }
+
+    /// Drive the connection future on its own task; report unexpected loss.
+    fn spawn_connection<T>(&self, connection: Connection<Socket, T>)
+    where
+        T: tokio_postgres::tls::TlsStream + Unpin + Send + 'static,
+    {
+        let generation = self.generation.clone();
+        let mine = generation.load(Ordering::SeqCst);
+        let events = self.events.clone();
+        let notify = self.notify.clone();
+        tokio::spawn(async move {
+            if let Err(e) = connection.await
+                && generation.load(Ordering::SeqCst) == mine
+            {
+                let _ = events.send(DbEvent::Disconnected(Some(format_pg_error(&e, None))));
+                notify();
+            }
+        });
+    }
+
+    async fn connect(&mut self, params: ConnectionParams) {
+        self.drop_client();
+        match self.open(&params).await {
+            Ok((client, canceller, tls)) => match server_info(&client, tls).await {
+                Ok(info) if info.version_num < MIN_SERVER_VERSION => {
+                    self.emit(DbEvent::ConnectFailed(format!(
+                        "PostgreSQL {} is not supported (14 or newer is required)",
+                        info.version
+                    )));
+                }
+                Ok(info) => {
+                    self.client = Some(client);
+                    if let Ok(mut c) = self.canceller.lock() {
+                        *c = Some(canceller);
+                    }
+                    self.emit(DbEvent::Connected(info));
+                }
+                Err(e) => self.emit(DbEvent::ConnectFailed(e)),
+            },
+            Err(e) => self.emit(DbEvent::ConnectFailed(e)),
+        }
+    }
+
+    async fn open(&self, p: &ConnectionParams) -> Result<(Client, Canceller, bool), String> {
+        let mut config = tokio_postgres::Config::new();
+        config
+            .host(&p.host)
+            .port(p.port)
+            .dbname(&p.database)
+            .user(&p.user)
+            .application_name("pg-column-reorder")
+            .connect_timeout(Duration::from_secs(15))
+            .keepalives(true);
+        if !p.password.is_empty() {
+            config.password(&p.password);
+        }
+
+        let err = |e: tokio_postgres::Error| format_pg_error(&e, None);
+        match p.ssl_mode {
+            SslMode::Disable => {
+                config.ssl_mode(tokio_postgres::config::SslMode::Disable);
+                let (client, connection) = config.connect(NoTls).await.map_err(err)?;
+                self.spawn_connection(connection);
+                let canceller = Canceller::Plain(client.cancel_token());
+                Ok((client, canceller, false))
+            }
+            mode => {
+                config.ssl_mode(if mode == SslMode::Prefer {
+                    tokio_postgres::config::SslMode::Prefer
+                } else {
+                    tokio_postgres::config::SslMode::Require
+                });
+                let tls = tls_connector(mode)?;
+                let (client, connection) = config.connect(tls.clone()).await.map_err(err)?;
+                self.spawn_connection(connection);
+                let canceller = Canceller::Tls(client.cancel_token(), tls);
+                Ok((client, canceller, mode != SslMode::Prefer))
+            }
+        }
+    }
+}
+
+async fn server_info(client: &Client, tls: bool) -> Result<ServerInfo, String> {
+    let row = client
+        .query_one(
+            "SELECT current_user::text, current_database()::text, \
+             current_setting('server_version'), current_setting('server_version_num')::int4, \
+             COALESCE((SELECT ssl FROM pg_catalog.pg_stat_ssl WHERE pid = pg_backend_pid()), false)",
+            &[],
+        )
+        .await
+        .map_err(|e| format_pg_error(&e, None))?;
+    Ok(ServerInfo {
+        user: row.get(0),
+        database: row.get(1),
+        version: row.get(2),
+        version_num: row.get(3),
+        tls: row.get::<_, bool>(4) || tls,
+    })
+}
+
+/// Execute a multi-statement script with the simple query protocol. On error
+/// the open transaction (if any) is rolled back explicitly so the session is
+/// usable again.
+async fn run_script(client: &Client, sql: &str) -> Result<Duration, String> {
+    let started = Instant::now();
+    match client.batch_execute(sql).await {
+        Ok(()) => Ok(started.elapsed()),
+        Err(e) => {
+            let msg = format_pg_error(&e, Some(sql));
+            let _ = client.batch_execute("ROLLBACK").await;
+            Err(msg)
+        }
+    }
+}
+
+// Compile-time check that the TLS connector type satisfies the driver bounds.
+#[allow(dead_code)]
+fn assert_tls_bounds()
+where
+    MakeRustlsConnect: MakeTlsConnect<Socket> + Clone + Send + Sync,
+    <MakeRustlsConnect as MakeTlsConnect<Socket>>::TlsConnect: TlsConnect<Socket> + Send,
+{
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn error_position_maps_to_line() {
+        let sql = "BEGIN;\nSELECT 1;\nSELEC oops;\nCOMMIT;";
+        let pos = sql.find("SELEC oops").unwrap() + 1;
+        assert_eq!(line_at_char_position(sql, pos), Some((3, "SELEC oops;")));
+        assert_eq!(line_at_char_position(sql, 1), Some((1, "BEGIN;")));
+        assert_eq!(line_at_char_position(sql, 0), None);
+        assert_eq!(line_at_char_position(sql, 10_000), None);
+    }
+
+    #[test]
+    fn password_is_not_debug_printed() {
+        let p = ConnectionParams {
+            password: "hunter2".into(),
+            ..Default::default()
+        };
+        assert!(!format!("{p:?}").contains("hunter2"));
+    }
+
+    #[test]
+    fn tls_configs_build() {
+        for mode in [SslMode::Prefer, SslMode::Require, SslMode::VerifyFull] {
+            assert!(tls_connector(mode).is_ok());
+        }
+    }
+}

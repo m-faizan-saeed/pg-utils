@@ -1,0 +1,45 @@
+[package]
+name = "pg-column-reorder"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Desktop GUI to visually reorder PostgreSQL table columns and generate a safe, atomic migration script"
+publish = false
+
+[dependencies]
+# GUI. `glow` (OpenGL) instead of wgpu keeps the binary small; no GTK anywhere.
+eframe = { version = "0.38", default-features = false, features = [
+    "default_fonts",
+    "glow",
+    "persistence",
+    "wayland",
+    "x11",
+] }
+egui = { version = "0.38", default-features = false, features = ["monochrome_emoji_fonts"] }
+
+# Database: tokio-postgres + rustls (ring backend). No OpenSSL / native-tls.
+tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "sync", "time", "fs"] }
+tokio-postgres = "0.7.19"
+tokio-postgres-rustls = "0.14"
+rustls = { version = "0.23.48", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+webpki-roots = "1.0"
+
+# Clipboard and native "Save as" dialog (XDG desktop portal on Linux, no GTK).
+arboard = "3.7"
+rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
+
+serde = { version = "1.0", features = ["derive"] }
+toml = "1.2.3"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
+
+# egui is noticeably sluggish fully unoptimized; optimize dependencies in dev.
+[profile.dev.package."*"]
+opt-level = 2
+
+[dev-dependencies]
+tempfile = "3.27.0"

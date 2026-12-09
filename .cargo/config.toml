@@ -1,0 +1,25 @@
+# Static linking configuration.
+#
+# The crate has no OpenSSL / native-tls dependency (TLS is rustls + ring), so
+# the only native libraries left are the C runtime and, on Linux, the system
+# graphics stack (OpenGL/EGL, X11/Wayland), which is loaded at runtime with
+# dlopen() rather than linked. See README.md for which target to pick.
+
+# Windows (MSVC): link the C runtime statically, so the .exe does not need the
+# Visual C++ Redistributable (vcruntime140.dll) on the target machine.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.aarch64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+# Linux musl: fully static executable (no libc.so). crt-static is already the
+# default for musl targets; it is spelled out here to make the intent explicit.
+# NOTE: a fully static binary cannot dlopen() the system's libGL/libEGL,
+# libX11 or libwayland-client, so it cannot open a window. Use it for headless
+# builds/CI only; ship the glibc build for desktops (see README.md).
+[target.x86_64-unknown-linux-musl]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.aarch64-unknown-linux-musl]
+rustflags = ["-C", "target-feature=+crt-static"]
