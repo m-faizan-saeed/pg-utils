@@ -1,4 +1,8 @@
-//! `eframe::App` implementation: state, layout and wiring to the DB worker.
+//! `eframe::App` implementation: the workspace shell.
+//!
+//! The shell owns the connection bar, the sidebar (saved connections, tools
+//! and saved queries, tables), the tab strip and the status bar, and routes
+//! database events to the tabs (see `ui::tabs`).
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -12,17 +16,15 @@ use serde::{Deserialize, Serialize};
 use tokio::runtime::Handle;
 use tokio::sync::mpsc;
 
-use super::highlight::highlight_sql;
-use super::reorder::column_list;
-use crate::config::{ConnectionStore, SaveOutcome, SavedConnection};
-use crate::db::{
-    self, ConnectionParams, DbCommand, DbEvent, DbHandle, ScriptKind, ServerInfo, SslMode,
+use super::tabs::{
+    AppContext, ColumnReorderTab, ConnectionChange, FileEvent, QueryDashboardTab, RED,
+    ShellRequest, TabBadge, TabId, ToolKind, ToolTab, chip, downcast,
 };
-use crate::model::{TableMetadata, TableSummary};
-use crate::sql::alignment::{layout_for_order, optimized_order};
-use crate::sql::generator::{new_table_name, unsupported_reason};
-use crate::sql::warnings::{SafetyWarning, Severity, analyze, human_bytes, human_count};
-use crate::sql::{Finish, GenerateOptions, generate_migration};
+use crate::config::{ConnectionStore, SaveOutcome, SavedConnection};
+use crate::db::{self, ConnectionParams, DbCommand, DbEvent, ServerInfo, SslMode};
+use crate::model::TableSummary;
+use crate::sql::ident::qualified;
+use crate::storage::queries::{QueryStore, QueryStoreChange, SavedQuery};
 
 /// Settings remembered between runs (never the password).
 #[derive(Serialize, Deserialize)]
@@ -33,6 +35,10 @@ struct Persisted {
     /// Name of the saved connection used last.
     last_connection: Option<String>,
     theme: ThemeChoice,
+    /// Whether the Column Reorderer tab was open.
+    reorder_open: bool,
+    /// Saved queries open as tabs, reopened on start.
+    open_queries: Vec<String>,
 }
 
 /// Light / dark / follow-the-OS appearance, remembered between runs.
@@ -80,6 +86,8 @@ impl Default for Persisted {
             verify_row_count: true,
             last_connection: None,
             theme: ThemeChoice::System,
+            reorder_open: true,
+            open_queries: Vec::new(),
         }
     }
 }
@@ -101,6 +109,10 @@ pub struct StartupOptions {
     pub connection: Option<String>,
     /// Connections file location (`--connections FILE`).
     pub connections_file: Option<PathBuf>,
+    /// Open this saved query on start (`--query NAME`).
+    pub query: Option<String>,
+    /// Saved queries file location (`--queries FILE`).
+    pub queries_file: Option<PathBuf>,
 }
 
 pub const USAGE: &str = "\
@@ -112,6 +124,9 @@ Usage: pg-column-reorder [OPTIONS]
                          a name without a schema means public)
   --connections FILE     saved connections file (default: $PG_REORDER_CONNECTIONS,
                          else <config dir>/pg-column-reorder/connections.toml)
+  --query NAME           open the saved query NAME in a dashboard tab
+  --queries FILE         saved queries file (default: $PG_REORDER_QUERIES,
+                         else <config dir>/pg-column-reorder/queries.toml)
   -h, --help             show this help
 
 Connection fields are prefilled from the standard libpq environment variables
@@ -151,6 +166,13 @@ impl StartupOptions {
                 "--connections" => {
                     let file = args.next().ok_or("--connections needs a file path")?;
                     o.connections_file = Some(PathBuf::from(file));
+                }
+                "--query" => {
+                    o.query = Some(args.next().ok_or("--query needs a name")?);
+                }
+                "--queries" => {
+                    let file = args.next().ok_or("--queries needs a file path")?;
+                    o.queries_file = Some(PathBuf::from(file));
                 }
                 "--table" => {
                     let value = args.next().ok_or("--table needs a value")?;
@@ -199,12 +221,6 @@ enum ConnState {
     Connected(ServerInfo),
 }
 
-struct Banner {
-    ok: bool,
-    title: String,
-    detail: String,
-}
-
 /// Host/port/database/user: what identifies "the same database".
 fn target_of(p: &ConnectionParams) -> (String, u16, String, String) {
     (
@@ -223,23 +239,19 @@ enum ConnectionAction {
     New,
 }
 
-/// State of the "Execute migration" confirmation dialog.
-#[derive(Default)]
-struct Confirm {
-    backup_acknowledged: bool,
-    typed_name: String,
+/// A pending dialog about a saved query.
+enum QueryDialog {
+    Rename {
+        old: String,
+        name: String,
+        error: Option<String>,
+    },
+    Delete(String),
 }
 
-enum FileEvent {
-    Saved(PathBuf),
-    Failed(String),
-}
-
-pub struct ReorderApp {
-    runtime: Handle,
-    db: DbHandle,
+pub struct WorkbenchApp {
+    app: AppContext,
     events: mpsc::UnboundedReceiver<DbEvent>,
-    file_tx: mpsc::UnboundedSender<FileEvent>,
     file_rx: mpsc::UnboundedReceiver<FileEvent>,
 
     persisted: Persisted,
@@ -255,34 +267,24 @@ pub struct ReorderApp {
     /// Saved connection awaiting delete confirmation.
     delete_request: Option<String>,
     /// Target of the most recent connect request; switching to another
-    /// database clears the table explorer.
+    /// database clears everything tied to the old one.
     last_target: Option<(String, u16, String, String)>,
 
     tables: Vec<TableSummary>,
     tables_loading: bool,
     table_filter: String,
-    selected: Option<TableSummary>,
 
-    meta: Option<TableMetadata>,
-    table_loading: bool,
-    table_error: Option<String>,
-    order: Vec<usize>,
-
-    script: Result<String, String>,
-    warnings: Vec<SafetyWarning>,
-    /// Highlighted script, keyed by (script hash, dark mode).
-    sql_job: Option<(u64, LayoutJob)>,
-
-    running: Option<ScriptKind>,
-    banner: Option<Banner>,
-    confirm: Option<Confirm>,
-    clipboard: Option<arboard::Clipboard>,
-    status: String,
+    tabs: Vec<Box<dyn ToolTab>>,
+    active_tab: Option<TabId>,
+    query_filter: String,
+    query_dialog: Option<QueryDialog>,
+    /// Tab with unsaved changes awaiting "discard?" confirmation.
+    close_request: Option<TabId>,
     #[cfg(debug_assertions)]
     dev: Option<super::devtools::DevScript>,
 }
 
-impl ReorderApp {
+impl WorkbenchApp {
     pub fn new(cc: &eframe::CreationContext<'_>, runtime: Handle, startup: StartupOptions) -> Self {
         super::configure_fonts(&cc.egui_ctx);
 
@@ -304,6 +306,13 @@ impl ReorderApp {
         if conn_error.is_none() && !store_warnings.is_empty() {
             conn_error = Some(format!("Saved connections: {}", store_warnings.join("; ")));
         }
+
+        let queries_path = startup
+            .queries_file
+            .clone()
+            .or_else(QueryStore::default_path)
+            .unwrap_or_else(|| PathBuf::from(crate::storage::queries::FILE_NAME));
+        let (queries, query_warnings) = QueryStore::load(queries_path);
 
         // Precedence: last form state < last saved connection < PG* env vars
         // < --connection NAME.
@@ -338,12 +347,19 @@ impl ReorderApp {
         let ctx = cc.egui_ctx.clone();
         let (db, events) = db::spawn_worker(&runtime, move || ctx.request_repaint());
         let (file_tx, file_rx) = mpsc::unbounded_channel();
+        let mut app = AppContext::new(runtime, db, queries, file_tx);
+        app.verify_row_count = persisted.verify_row_count;
+        if let Some(e) = app.queries.load_error() {
+            app.toasts
+                .error("Saved queries not loaded; see the sidebar");
+            app.status = format!("Saved queries not loaded: {e}");
+        } else if !query_warnings.is_empty() {
+            app.status = format!("Saved queries: {}", query_warnings.join("; "));
+        }
 
-        let mut app = Self {
-            runtime,
-            db,
+        let mut shell = Self {
+            app,
             events,
-            file_tx,
             file_rx,
             persisted,
             conn: ConnState::Disconnected,
@@ -357,29 +373,47 @@ impl ReorderApp {
             tables: Vec::new(),
             tables_loading: false,
             table_filter: String::new(),
-            selected: None,
-            meta: None,
-            table_loading: false,
-            table_error: None,
-            order: Vec::new(),
-            script: Err(String::new()),
-            warnings: Vec::new(),
-            sql_job: None,
-            running: None,
-            banner: None,
-            confirm: None,
-            clipboard: None,
-            status: "Not connected".into(),
+            tabs: Vec::new(),
+            active_tab: None,
+            query_filter: String::new(),
+            query_dialog: None,
+            close_request: None,
             #[cfg(debug_assertions)]
             dev: super::devtools::DevScript::from_env(),
         };
-        // Opened once the connection is up (see the `Connected` event).
-        app.selected = startup.table;
-        if connect {
-            app.request_connect();
+
+        // Reopen the workspace: the reorderer (unless closed last time or a
+        // table was requested), then the saved queries that were open.
+        if shell.persisted.reorder_open || startup.table.is_some() {
+            shell.open_tool(ToolKind::ColumnReorder);
         }
-        app
+        for name in shell.persisted.open_queries.clone() {
+            shell.open_saved_query(&name, true);
+        }
+        // Opened once the connection is up (see `ConnectionChange::Connected`).
+        if let Some(table) = startup.table {
+            let reorder = shell.open_tool(ToolKind::ColumnReorder);
+            if let Some(t) = shell
+                .tab_mut(reorder)
+                .and_then(downcast::<ColumnReorderTab>)
+            {
+                t.preselect(table);
+            }
+        } else if let Some(first) = shell.tabs.first() {
+            shell.active_tab = Some(first.id());
+        }
+        if let Some(name) = &startup.query
+            && !shell.open_saved_query(name, false)
+        {
+            shell.app.status = format!("No saved query named \"{name}\"");
+        }
+        if connect {
+            shell.request_connect();
+        }
+        shell
     }
+
+    // ---- connection -------------------------------------------------------------
 
     fn request_connect(&mut self) {
         let p = self.persisted.connection.clone();
@@ -393,20 +427,27 @@ impl ReorderApp {
             self.last_target = Some(target);
             self.conn = ConnState::Connecting;
             self.conn_error = None;
-            self.status = format!("Connecting to {}:{}…", p.host, p.port);
-            self.db.send(DbCommand::Connect(p));
+            self.app.endpoint = format!("{}:{}", p.host, p.port);
+            self.app.status = format!("Connecting to {}:{}…", p.host, p.port);
+            self.app.db.send(DbCommand::Connect(p));
         }
     }
 
     /// Forget everything that belongs to the previous database.
     fn reset_database_state(&mut self) {
         self.tables.clear();
-        self.selected = None;
-        self.meta = None;
-        self.order.clear();
-        self.table_error = None;
-        self.banner = None;
-        self.regenerate();
+        self.broadcast(ConnectionChange::TargetChanged);
+    }
+
+    fn broadcast(&mut self, change: ConnectionChange) {
+        for tab in &mut self.tabs {
+            tab.on_connection(change, &mut self.app);
+        }
+    }
+
+    /// A tab is using the main session (e.g. a running migration).
+    fn session_busy(&self) -> bool {
+        self.tabs.iter().any(|t| t.holds_session())
     }
 
     // ---- saved connections ------------------------------------------------------
@@ -444,7 +485,7 @@ impl ReorderApp {
         let saved = SavedConnection::from_params(&name, &params, self.save_password);
         match self.store.upsert(self.active_connection.as_deref(), saved) {
             Ok(outcome) => {
-                self.status = format!(
+                self.app.status = format!(
                     "{} connection \"{name}\" in {}",
                     if outcome == SaveOutcome::Added {
                         "Saved"
@@ -477,7 +518,7 @@ impl ReorderApp {
                 if self.load_saved(&name) {
                     self.active_connection = None;
                     self.connection_name = format!("{name} (copy)");
-                    self.status = "Change the database or user, then Save the copy.".into();
+                    self.app.status = "Change the database or user, then Save the copy.".into();
                 }
             }
             ConnectionAction::AskDelete(name) => self.delete_request = Some(name),
@@ -498,256 +539,213 @@ impl ReorderApp {
         }
     }
 
-    fn options(&self, finish: Finish) -> GenerateOptions {
-        GenerateOptions {
-            finish,
-            verify_row_count: self.persisted.verify_row_count,
+    fn reload_tables(&mut self) {
+        self.tables_loading = true;
+        self.app.db.send(DbCommand::ListTables);
+    }
+
+    // ---- tabs -------------------------------------------------------------------------
+
+    fn tab_mut(&mut self, id: TabId) -> Option<&mut Box<dyn ToolTab>> {
+        self.tabs.iter_mut().find(|t| t.id() == id)
+    }
+
+    fn reorder_tab(&mut self) -> Option<&mut ColumnReorderTab> {
+        self.tabs.iter_mut().find_map(downcast::<ColumnReorderTab>)
+    }
+
+    /// Open (or focus, for single-instance tools) a tool; returns its tab id.
+    fn open_tool(&mut self, kind: ToolKind) -> TabId {
+        if kind.single_instance() {
+            let existing = match kind {
+                ToolKind::ColumnReorder => self.tabs.iter_mut().find_map(|t| {
+                    let id = t.id();
+                    downcast::<ColumnReorderTab>(t).map(|_| id)
+                }),
+            };
+            if let Some(id) = existing {
+                self.active_tab = Some(id);
+                return id;
+            }
+        }
+        let id = self.app.next_id();
+        let mut tab = kind.open(id);
+        if self.app.connected().is_some() {
+            tab.on_connection(ConnectionChange::Connected, &mut self.app);
+        }
+        // Tools go before query tabs, in launcher order.
+        let at = self
+            .tabs
+            .iter()
+            .position(|t| t.badge() != TabBadge::Tool)
+            .unwrap_or(self.tabs.len());
+        self.tabs.insert(at, tab);
+        self.active_tab = Some(id);
+        id
+    }
+
+    /// Open a saved query; focuses an existing tab for it unless `new_tab`.
+    fn open_saved_query(&mut self, name: &str, new_tab: bool) -> bool {
+        let Some(query) = self.app.queries.find(name).cloned() else {
+            return false;
+        };
+        if !new_tab
+            && let Some(id) = self
+                .tabs
+                .iter_mut()
+                .filter_map(|t| {
+                    let id = t.id();
+                    downcast::<QueryDashboardTab>(t)
+                        .and_then(|q| q.saved_name().map(str::to_owned))
+                        .filter(|n| n.eq_ignore_ascii_case(&query.name))
+                        .map(|_| id)
+                })
+                .next()
+        {
+            self.active_tab = Some(id);
+            return true;
+        }
+        let id = self.app.next_id();
+        self.tabs
+            .push(Box::new(QueryDashboardTab::from_saved(id, query)));
+        self.active_tab = Some(id);
+        true
+    }
+
+    fn new_query(&mut self, name: Option<String>, sql: String) {
+        let base = name.unwrap_or_else(|| "New query".into());
+        let name = self.app.queries.free_name(&base);
+        let id = self.app.next_id();
+        self.tabs
+            .push(Box::new(QueryDashboardTab::new_draft(id, name, sql)));
+        self.active_tab = Some(id);
+    }
+
+    fn request_close(&mut self, id: TabId) {
+        match self.tabs.iter().find(|t| t.id() == id) {
+            Some(t) if t.dirty() => self.close_request = Some(id),
+            Some(_) => self.close_tab(id),
+            None => {}
         }
     }
 
-    /// Rebuild the script and warnings after any change to table/order/options.
-    fn regenerate(&mut self) {
-        let Some(meta) = &self.meta else {
-            self.script = Err(String::new());
-            self.warnings.clear();
+    fn close_tab(&mut self, id: TabId) {
+        let Some(pos) = self.tabs.iter().position(|t| t.id() == id) else {
             return;
         };
-        self.script = generate_migration(meta, &self.order, &self.options(Finish::Commit))
-            .map_err(|e| e.to_string());
-        let user = self.connected().map(|c| c.user.as_str());
-        self.warnings = analyze(meta, &self.order, user);
+        let mut tab = self.tabs.remove(pos);
+        tab.on_close(&mut self.app);
+        if self.active_tab == Some(id) {
+            self.active_tab = self
+                .tabs
+                .get(pos)
+                .or_else(|| self.tabs.get(pos.wrapping_sub(1)))
+                .or_else(|| self.tabs.last())
+                .map(|t| t.id());
+        }
     }
 
-    fn has_danger(&self) -> bool {
-        self.warnings.iter().any(|w| w.severity == Severity::Danger)
+    fn open_table_in_reorderer(&mut self, table: TableSummary) {
+        self.open_tool(ToolKind::ColumnReorder);
+        let Self { tabs, app, .. } = self;
+        if let Some(t) = tabs.iter_mut().find_map(downcast::<ColumnReorderTab>) {
+            t.select_table(table, app);
+        }
     }
 
-    fn select_table(&mut self, table: TableSummary) {
-        self.db.send(DbCommand::LoadTable {
-            schema: table.schema.clone(),
-            name: table.name.clone(),
-        });
-        self.selected = Some(table);
-        self.table_loading = true;
-        self.table_error = None;
-        self.banner = None;
+    fn new_query_for_table(&mut self, table: &TableSummary) {
+        let sql = format!(
+            "SELECT *\nFROM {}\nLIMIT {{{{limit_rows:int=100}}}}",
+            qualified(&table.schema, &table.name)
+        );
+        self.new_query(Some(format!("{}.{}", table.schema, table.name)), sql);
     }
 
-    fn reload_tables(&mut self) {
-        self.tables_loading = true;
-        self.db.send(DbCommand::ListTables);
+    fn queries_changed(&mut self, change: QueryStoreChange) {
+        for tab in &mut self.tabs {
+            tab.on_queries_changed(&change, &mut self.app);
+        }
     }
 
-    // ---- events -----------------------------------------------------------------
+    // ---- events -----------------------------------------------------------------------
 
     fn handle_events(&mut self) {
         while let Ok(event) = self.events.try_recv() {
             match event {
                 DbEvent::Connected(info) => {
-                    self.status = format!(
+                    self.app.status = format!(
                         "Connected to {} as {} (PostgreSQL {})",
                         info.database, info.user, info.version
                     );
+                    self.app.server = Some(info.clone());
                     self.conn = ConnState::Connected(info);
                     self.conn_error = None;
                     self.reload_tables();
-                    if let Some(t) = self.selected.clone() {
-                        self.select_table(t);
-                    }
+                    self.broadcast(ConnectionChange::Connected);
                 }
                 DbEvent::ConnectFailed(e) => {
                     self.conn = ConnState::Disconnected;
-                    self.status = "Connection failed".into();
+                    self.app.server = None;
+                    self.app.status = "Connection failed".into();
                     self.conn_error = Some(e);
                 }
                 DbEvent::Disconnected(reason) => {
                     self.conn = ConnState::Disconnected;
-                    self.running = None;
+                    self.app.server = None;
                     self.tables_loading = false;
-                    self.table_loading = false;
-                    self.status = "Disconnected".into();
+                    self.app.status = "Disconnected".into();
                     if let Some(r) = reason {
                         self.conn_error = Some(format!("Connection lost: {r}"));
                     }
+                    self.broadcast(ConnectionChange::Disconnected);
                 }
                 DbEvent::Tables(result) => {
                     self.tables_loading = false;
                     match result {
                         Ok(t) => {
-                            self.status = format!("{} tables", t.len());
+                            self.app.status = format!("{} tables", t.len());
                             self.tables = t;
                         }
                         Err(e) => self.conn_error = Some(format!("Listing tables failed: {e}")),
                     }
                 }
-                DbEvent::TableLoaded(result) => {
-                    let wanted = |m: &TableMetadata| {
-                        self.selected
-                            .as_ref()
-                            .is_some_and(|s| s.schema == m.schema && s.name == m.name)
-                    };
-                    match result {
-                        // A response for a table that is no longer selected.
-                        Ok(m) if !wanted(&m) => continue,
-                        Ok(m) => {
-                            self.status = format!(
-                                "Loaded {}.{}: {} columns, {} indexes, {} dependent views",
-                                m.schema,
-                                m.name,
-                                m.columns.len(),
-                                m.indexes.len(),
-                                m.dependent_views.len()
-                            );
-                            self.order = (0..m.columns.len()).collect();
-                            self.meta = Some(*m);
-                            self.table_error = None;
-                        }
-                        Err(e) => {
-                            self.meta = None;
-                            self.table_error = Some(e);
+                other => {
+                    // Tab-specific: offered to each tab until one takes it.
+                    // Unclaimed events (e.g. for a closed tab) are dropped.
+                    let mut event = Some(other);
+                    for tab in &mut self.tabs {
+                        tab.on_db_event(&mut event, &mut self.app);
+                        if event.is_none() {
+                            break;
                         }
                     }
-                    self.table_loading = false;
-                    self.regenerate();
-                }
-                DbEvent::ScriptFinished { kind, result } => {
-                    self.running = None;
-                    self.banner = Some(match (&kind, result) {
-                        (ScriptKind::DryRun, Ok(d)) => Banner {
-                            ok: true,
-                            title: "Dry run succeeded".into(),
-                            detail: format!(
-                                "The whole script ran in {} and was rolled back. No changes were made.",
-                                fmt_duration(d)
-                            ),
-                        },
-                        (ScriptKind::DryRun, Err(e)) => Banner {
-                            ok: false,
-                            title: "Dry run failed (rolled back, nothing changed)".into(),
-                            detail: e,
-                        },
-                        (ScriptKind::Migration, Ok(d)) => Banner {
-                            ok: true,
-                            title: "Migration committed".into(),
-                            detail: format!(
-                                "Completed in {}. Table metadata reloaded.",
-                                fmt_duration(d)
-                            ),
-                        },
-                        (ScriptKind::Migration, Err(e)) => Banner {
-                            ok: false,
-                            title: "Migration failed and was rolled back".into(),
-                            detail: e,
-                        },
-                    });
-                    if kind == ScriptKind::Migration
-                        && let Some(t) = self.selected.clone()
-                    {
-                        let banner = self.banner.take();
-                        self.select_table(t);
-                        self.banner = banner;
-                    }
-                    self.status = self
-                        .banner
-                        .as_ref()
-                        .map(|b| b.title.clone())
-                        .unwrap_or_default();
                 }
             }
         }
 
         while let Ok(event) = self.file_rx.try_recv() {
             match event {
-                FileEvent::Saved(path) => self.status = format!("Saved {}", path.display()),
+                FileEvent::Saved(path) => {
+                    self.app.status = format!("Saved {}", path.display());
+                    self.app.toasts.success(format!("Saved {}", path.display()));
+                }
                 FileEvent::Failed(e) => {
-                    self.banner = Some(Banner {
-                        ok: false,
-                        title: "Saving failed".into(),
-                        detail: e,
-                    })
+                    self.app.status = format!("Saving failed: {e}");
+                    self.app.toasts.error(format!("Saving failed: {e}"));
                 }
             }
         }
     }
 
-    // ---- actions ----------------------------------------------------------------
-
-    fn copy_script(&mut self, ctx: &egui::Context) {
-        let Ok(sql) = &self.script else { return };
-        if self.clipboard.is_none() {
-            self.clipboard = arboard::Clipboard::new().ok();
-        }
-        let copied = self
-            .clipboard
-            .as_mut()
-            .is_some_and(|c| c.set_text(sql.clone()).is_ok());
-        if !copied {
-            // Fall back to the windowing system's clipboard via egui.
-            ctx.copy_text(sql.clone());
-        }
-        self.status = "Script copied to clipboard".into();
-    }
-
-    fn save_script(&mut self, ctx: &egui::Context) {
-        let (Ok(sql), Some(meta)) = (&self.script, &self.meta) else {
-            return;
-        };
-        let sql = sql.clone();
-        let file_name = format!("reorder_{}_{}.sql", meta.schema, meta.name).replace(
-            |c: char| !(c.is_alphanumeric() || matches!(c, '_' | '-' | '.')),
-            "_",
-        );
-        let tx = self.file_tx.clone();
-        let ctx = ctx.clone();
-        // The native dialog runs off the UI thread so the window keeps painting.
-        self.runtime.spawn(async move {
-            let picked = rfd::AsyncFileDialog::new()
-                .set_title("Save migration script")
-                .set_file_name(&file_name)
-                .add_filter("SQL script", &["sql"])
-                .save_file()
-                .await;
-            if let Some(handle) = picked {
-                let path = handle.path().to_path_buf();
-                let event = match tokio::fs::write(&path, sql).await {
-                    Ok(()) => FileEvent::Saved(path),
-                    Err(e) => FileEvent::Failed(format!("{}: {e}", path.display())),
-                };
-                let _ = tx.send(event);
-                ctx.request_repaint();
+    fn handle_requests(&mut self) {
+        for request in std::mem::take(&mut self.app.requests) {
+            match request {
+                ShellRequest::QueriesChanged(change) => self.queries_changed(change),
             }
-        });
-    }
-
-    fn start_dry_run(&mut self) {
-        let Some(meta) = &self.meta else { return };
-        match generate_migration(meta, &self.order, &self.options(Finish::Rollback)) {
-            Ok(sql) => {
-                self.banner = None;
-                self.running = Some(ScriptKind::DryRun);
-                self.status = "Dry run in progress…".into();
-                self.db.send(DbCommand::RunScript {
-                    kind: ScriptKind::DryRun,
-                    sql,
-                });
-            }
-            Err(e) => self.script = Err(e.to_string()),
         }
-    }
-
-    fn start_migration(&mut self) {
-        let Ok(sql) = self.script.clone() else { return };
-        self.banner = None;
-        self.running = Some(ScriptKind::Migration);
-        self.status = "Migration in progress…".into();
-        self.db.send(DbCommand::RunScript {
-            kind: ScriptKind::Migration,
-            sql,
-        });
     }
 
     // ---- panels -------------------------------------------------------------------
-
     /// Light / Dark / System buttons (laid out right-to-left by the caller).
     fn theme_selector(&mut self, ui: &mut Ui) {
         for choice in ThemeChoice::ALL.into_iter().rev() {
@@ -854,10 +852,10 @@ impl ReorderApp {
                 }
                 ConnState::Connected(_) => {
                     if ui
-                        .add_enabled(self.running.is_none(), egui::Button::new("Disconnect"))
+                        .add_enabled(!self.session_busy(), egui::Button::new("Disconnect"))
                         .clicked()
                     {
-                        self.db.send(DbCommand::Disconnect);
+                        self.app.db.send(DbCommand::Disconnect);
                     }
                 }
             }
@@ -932,7 +930,7 @@ impl ReorderApp {
             );
         }
 
-        let busy = self.running.is_some();
+        let busy = self.session_busy();
         let connected_name = match &self.conn {
             ConnState::Connected(_) | ConnState::Connecting => self.active_connection.clone(),
             ConnState::Disconnected => None,
@@ -1061,7 +1059,7 @@ impl ReorderApp {
                     if ui.button("Delete").clicked() {
                         match self.store.remove(&name) {
                             Ok(_) => {
-                                self.status = format!("Deleted saved connection \"{name}\"");
+                                self.app.status = format!("Deleted saved connection \"{name}\"");
                                 if self
                                     .active_connection
                                     .as_deref()
@@ -1080,6 +1078,185 @@ impl ReorderApp {
         });
         if close || response.should_close() {
             self.delete_request = None;
+        }
+    }
+
+    /// Tools launcher + saved queries.
+    fn library_section(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            ui.heading("Tools & Queries");
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui
+                    .add(egui::Button::new("+ New query").small())
+                    .on_hover_text("Open a new query dashboard with an empty editor")
+                    .clicked()
+                {
+                    self.new_query(None, String::new());
+                }
+            });
+        });
+
+        let active = self.active_tab;
+        let mut open_tool = None;
+        for kind in ToolKind::ALL {
+            let is_active = self
+                .tabs
+                .iter_mut()
+                .any(|t| Some(t.id()) == active && downcast::<ColumnReorderTab>(t).is_some());
+            if ui
+                .selectable_label(is_active, format!("{}  {}", kind.icon(), kind.title()))
+                .on_hover_text(kind.description())
+                .clicked()
+            {
+                open_tool = Some(kind);
+            }
+        }
+        if let Some(kind) = open_tool {
+            self.open_tool(kind);
+        }
+
+        if let Some(e) = self.app.queries.load_error() {
+            ui.add(
+                egui::Label::new(RichText::new(format!("⛔ Saved queries: {e}")).color(RED)).wrap(),
+            );
+            return;
+        }
+        if self.app.queries.queries().is_empty() {
+            ui.label(
+                RichText::new("No saved queries yet. Click \"+ New query\", then Save.")
+                    .weak()
+                    .small(),
+            );
+            return;
+        }
+        if self.app.queries.queries().len() > 6 {
+            ui.add(
+                TextEdit::singleline(&mut self.query_filter)
+                    .hint_text("🔍 Filter queries")
+                    .desired_width(f32::INFINITY),
+            );
+        }
+
+        // Name of the saved query shown in the active tab, for highlighting.
+        let active_query = {
+            let active = self.active_tab;
+            self.tabs
+                .iter_mut()
+                .find(|t| Some(t.id()) == active)
+                .and_then(downcast::<QueryDashboardTab>)
+                .and_then(|q| q.saved_name().map(str::to_lowercase))
+        };
+        let filter = self.query_filter.trim().to_lowercase();
+        let queries: Vec<SavedQuery> = self
+            .app
+            .queries
+            .queries()
+            .iter()
+            .filter(|q| {
+                filter.is_empty()
+                    || q.name.to_lowercase().contains(&filter)
+                    || q.folder.to_lowercase().contains(&filter)
+                    || q.description.to_lowercase().contains(&filter)
+            })
+            .cloned()
+            .collect();
+
+        let mut action: Option<(QueryAction, String)> = None;
+        let mut item = |ui: &mut Ui, q: &SavedQuery| {
+            let selected = active_query.as_deref() == Some(q.name.to_lowercase().as_str());
+            let lock = if q.read_only { "" } else { "  🔓" };
+            let mut tip = q.name.clone();
+            if !q.description.is_empty() {
+                tip.push_str(&format!("\n{}", q.description));
+            }
+            tip.push_str(if q.read_only {
+                "\nRead-only · click to open"
+            } else {
+                "\nWrite mode · click to open"
+            });
+            let response = ui
+                .selectable_label(selected, format!("🔍 {}{lock}", q.name))
+                .on_hover_text(tip);
+            if response.clicked() {
+                action = Some((QueryAction::Open, q.name.clone()));
+            }
+            response.context_menu(|ui| {
+                for (label, a) in [
+                    ("Open", QueryAction::Open),
+                    ("Open in new tab", QueryAction::OpenNew),
+                    ("Duplicate", QueryAction::Duplicate),
+                    ("Rename…", QueryAction::Rename),
+                    ("Delete…", QueryAction::Delete),
+                ] {
+                    if a == QueryAction::Rename {
+                        ui.separator();
+                    }
+                    if ui.button(label).clicked() {
+                        action = Some((a, q.name.clone()));
+                    }
+                }
+            });
+        };
+
+        ScrollArea::vertical()
+            .id_salt("saved-queries")
+            .max_height(240.0)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                let mut i = 0;
+                while i < queries.len() {
+                    let folder = queries[i].folder.clone();
+                    let group: Vec<&SavedQuery> = queries[i..]
+                        .iter()
+                        .take_while(|q| q.folder.eq_ignore_ascii_case(&folder))
+                        .collect();
+                    i += group.len();
+                    if folder.is_empty() {
+                        for q in group {
+                            item(ui, q);
+                        }
+                    } else {
+                        egui::CollapsingHeader::new(format!("📁 {folder}  ({})", group.len()))
+                            .id_salt(("query-folder", folder.to_lowercase()))
+                            .default_open(true)
+                            .show(ui, |ui| {
+                                for q in group {
+                                    item(ui, q);
+                                }
+                            });
+                    }
+                }
+                if queries.is_empty() {
+                    ui.label(RichText::new("No matching queries.").weak());
+                }
+            });
+
+        if let Some((a, name)) = action {
+            match a {
+                QueryAction::Open => {
+                    self.open_saved_query(&name, false);
+                }
+                QueryAction::OpenNew => {
+                    self.open_saved_query(&name, true);
+                }
+                QueryAction::Duplicate => match self.app.queries.duplicate(&name) {
+                    Ok(change) => {
+                        if let QueryStoreChange::Saved { name: copy, .. } = &change {
+                            self.app.toasts.success(format!("Created \"{copy}\""));
+                        }
+                        self.queries_changed(change);
+                    }
+                    Err(e) => self.app.toasts.error(e.to_string()),
+                },
+                QueryAction::Rename => {
+                    self.query_dialog = Some(QueryDialog::Rename {
+                        name: name.clone(),
+                        old: name,
+                        error: None,
+                    });
+                }
+                QueryAction::Delete => self.query_dialog = Some(QueryDialog::Delete(name)),
+            }
         }
     }
 
@@ -1112,9 +1289,12 @@ impl ReorderApp {
             return;
         }
 
+        let selected = self.reorder_tab().and_then(|t| t.selected().cloned());
         let filter = self.table_filter.to_lowercase();
-        let mut clicked = None;
+        let mut open = None;
+        let mut query_for = None;
         ScrollArea::vertical()
+            .id_salt("tables")
             .auto_shrink([false; 2])
             .show(ui, |ui| {
                 let mut i = 0;
@@ -1142,10 +1322,21 @@ impl ReorderApp {
                         .default_open(true)
                         .show(ui, |ui| {
                             for t in visible {
-                                let selected = self.selected.as_ref() == Some(t);
-                                if ui.selectable_label(selected, &t.name).clicked() && !selected {
-                                    clicked = Some(t.clone());
+                                let is_selected = selected.as_ref() == Some(t);
+                                let response = ui
+                                    .selectable_label(is_selected, &t.name)
+                                    .on_hover_text("Click to open in the Column Reorderer; right-click for more");
+                                if response.clicked() {
+                                    open = Some(t.clone());
                                 }
+                                response.context_menu(|ui| {
+                                    if ui.button("Open in Column Reorderer").clicked() {
+                                        open = Some(t.clone());
+                                    }
+                                    if ui.button("New query from this table").clicked() {
+                                        query_for = Some(t.clone());
+                                    }
+                                });
                             }
                         });
                 }
@@ -1153,401 +1344,343 @@ impl ReorderApp {
                     ui.label(RichText::new("No tables found.").weak());
                 }
             });
-        if let Some(t) = clicked {
-            self.select_table(t);
+        if let Some(t) = open {
+            let already = selected.as_ref() == Some(&t);
+            if already {
+                self.open_tool(ToolKind::ColumnReorder);
+            } else {
+                self.open_table_in_reorderer(t);
+            }
+        }
+        if let Some(t) = query_for {
+            self.new_query_for_table(&t);
         }
     }
 
-    fn center(&mut self, ui: &mut Ui) {
-        if self.connected().is_none() && self.meta.is_none() {
-            ui.centered_and_justified(|ui| {
-                ui.label(
-                    RichText::new("Connect to a PostgreSQL database to get started.")
-                        .size(16.0)
-                        .weak(),
-                );
+    fn tab_strip(&mut self, ui: &mut Ui) {
+        let mut activate = None;
+        let mut close = None;
+        let mut new_query = false;
+        let mut open_tool = None;
+        ScrollArea::horizontal()
+            .id_salt("tab-strip")
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    for tab in &self.tabs {
+                        let id = tab.id();
+                        let active = self.active_tab == Some(id);
+                        let visuals = ui.visuals().clone();
+                        let frame = Frame::new()
+                            .fill(if active {
+                                visuals.selection.bg_fill.gamma_multiply(0.35)
+                            } else {
+                                visuals.faint_bg_color
+                            })
+                            .stroke(Stroke::new(
+                                1.0,
+                                if active {
+                                    visuals.selection.stroke.color
+                                } else {
+                                    visuals.widgets.noninteractive.bg_stroke.color
+                                },
+                            ))
+                            .corner_radius(CornerRadius {
+                                nw: 6,
+                                ne: 6,
+                                sw: 0,
+                                se: 0,
+                            })
+                            .inner_margin(Margin::symmetric(6, 3));
+                        let response = frame
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    let badge = tab.badge();
+                                    let title = format!(
+                                        "{} {}{}",
+                                        tab.icon(),
+                                        tab.title(),
+                                        if tab.dirty() { " •" } else { "" }
+                                    );
+                                    let text = if active {
+                                        RichText::new(title).strong()
+                                    } else {
+                                        RichText::new(title)
+                                    };
+                                    let label = ui
+                                        .add(
+                                            egui::Label::new(text)
+                                                .selectable(false)
+                                                .sense(egui::Sense::click()),
+                                        )
+                                        .on_hover_text(tab.tooltip());
+                                    if label.clicked() {
+                                        activate = Some(id);
+                                    }
+                                    if label.middle_clicked() && tab.closable() {
+                                        close = Some(id);
+                                    }
+                                    chip(ui, badge.text(), badge.color());
+                                    if tab.busy() {
+                                        ui.add(egui::Spinner::new().size(12.0));
+                                    }
+                                    if tab.closable()
+                                        && ui
+                                            .add(egui::Button::new("×").small().frame(false))
+                                            .on_hover_text("Close tab (middle-click also works)")
+                                            .clicked()
+                                    {
+                                        close = Some(id);
+                                    }
+                                });
+                            })
+                            .response
+                            .interact(egui::Sense::click());
+                        if response.clicked() {
+                            activate = Some(id);
+                        }
+                        if response.middle_clicked() && tab.closable() {
+                            close = Some(id);
+                        }
+                    }
+                    ui.menu_button(RichText::new("+").strong(), |ui| {
+                        if ui.button("🔍 New query").clicked() {
+                            new_query = true;
+                        }
+                        ui.separator();
+                        for kind in ToolKind::ALL {
+                            if ui
+                                .button(format!("{} {}", kind.icon(), kind.title()))
+                                .on_hover_text(kind.description())
+                                .clicked()
+                            {
+                                open_tool = Some(kind);
+                            }
+                        }
+                    })
+                    .response
+                    .on_hover_text("Open a new query or tool tab");
+                });
             });
-            return;
+        if let Some(id) = activate {
+            self.active_tab = Some(id);
         }
-        if self.table_loading && self.meta.is_none() {
-            ui.centered_and_justified(|ui| ui.spinner());
-            return;
+        if let Some(id) = close {
+            self.request_close(id);
         }
-        if let Some(e) = &self.table_error {
-            error_frame(ui, "Could not load table", e);
-            return;
+        if new_query {
+            self.new_query(None, String::new());
         }
-        let Some(meta) = &self.meta else {
-            ui.centered_and_justified(|ui| {
-                ui.label(
-                    RichText::new("Select a table on the left.")
-                        .size(16.0)
-                        .weak(),
-                );
+        if let Some(kind) = open_tool {
+            self.open_tool(kind);
+        }
+    }
+
+    fn workspace(&mut self, ui: &mut Ui) {
+        egui::Panel::top("tab-strip")
+            .frame(Frame::NONE.inner_margin(Margin {
+                left: 0,
+                right: 0,
+                top: 2,
+                bottom: 0,
+            }))
+            .show(ui, |ui| {
+                self.tab_strip(ui);
+                ui.add_space(2.0);
             });
+        let active = self.active_tab;
+        let Self { tabs, app, .. } = self;
+        match tabs.iter_mut().find(|t| Some(t.id()) == active) {
+            Some(tab) => {
+                egui::CentralPanel::default()
+                    .frame(Frame::NONE.inner_margin(Margin {
+                        left: 0,
+                        right: 0,
+                        top: 6,
+                        bottom: 0,
+                    }))
+                    .show(ui, |ui| tab.ui(ui, app));
+            }
+            None => {
+                let mut new_query = false;
+                let mut open_reorder = false;
+                ui.vertical_centered(|ui| {
+                    ui.add_space(ui.available_height() / 3.0);
+                    ui.label(RichText::new("No open tabs").size(18.0).weak());
+                    ui.add_space(8.0);
+                    if ui.button("🔍 New query").clicked() {
+                        new_query = true;
+                    }
+                    if ui
+                        .button(format!(
+                            "{} {}",
+                            ToolKind::ColumnReorder.icon(),
+                            ToolKind::ColumnReorder.title()
+                        ))
+                        .clicked()
+                    {
+                        open_reorder = true;
+                    }
+                });
+                if new_query {
+                    self.new_query(None, String::new());
+                }
+                if open_reorder {
+                    self.open_tool(ToolKind::ColumnReorder);
+                }
+            }
+        }
+    }
+
+    fn query_dialog(&mut self, ctx: &egui::Context) {
+        let Some(dialog) = &mut self.query_dialog else {
             return;
         };
-
-        ui.horizontal(|ui| {
-            ui.heading(format!("{}.{}", meta.schema, meta.name));
-            if self.table_loading {
-                ui.spinner();
-            }
-        });
-        ui.horizontal_wrapped(|ui| {
-            let rows = if meta.estimated_rows < 0.0 {
-                "unknown (not analyzed)".to_owned()
-            } else {
-                human_count(meta.estimated_rows)
-            };
-            ui.label(format!(
-                "≈ {rows} rows · {} · {} columns · {} constraints · {} indexes · {} triggers · {} dependent views · owner {}",
-                human_bytes(meta.total_bytes),
-                meta.columns.len(),
-                meta.constraints.len(),
-                meta.indexes.len(),
-                meta.triggers.len(),
-                meta.dependent_views.len(),
-                meta.owner
-            ));
-        });
-
-        let blocked = unsupported_reason(meta).is_some();
-        let mut changed = false;
-        ui.horizontal(|ui| {
-            let original: Vec<usize> = (0..meta.columns.len()).collect();
-            if ui
-                .add_enabled(self.order != original, egui::Button::new("↺ Reset Order"))
-                .on_hover_text("Restore the current physical column order")
-                .clicked()
-            {
-                self.order = original;
-                changed = true;
-            }
-            if ui
-                .add_enabled(!blocked, egui::Button::new("⚡ Auto-Optimize Alignment (Byte Padding)"))
-                .on_hover_text(
-                    "Order fixed-width columns from 8-byte to 1-byte alignment, followed by \
-                     variable-length columns, minimizing alignment padding in every row. \
-                     Columns within each group keep their relative order.",
-                )
-                .clicked()
-            {
-                let optimized = optimized_order(meta, &self.order);
-                if optimized != self.order {
-                    self.order = optimized;
-                    changed = true;
-                }
-            }
-            let now = layout_for_order(meta, &(0..meta.columns.len()).collect::<Vec<_>>());
-            let new = layout_for_order(meta, &self.order);
-            let approx = if now.estimated || new.estimated { "≈" } else { "" };
-            let text = format!(
-                "Alignment padding: {approx}{} B/row now, {approx}{} B/row with the new order",
-                now.padding_bytes, new.padding_bytes
-            );
-            let color = if new.padding_bytes < now.padding_bytes {
-                Color32::from_rgb(0x40, 0xb0, 0x60)
-            } else if new.padding_bytes > now.padding_bytes {
-                Color32::from_rgb(0xe0, 0xa0, 0x20)
-            } else {
-                ui.visuals().weak_text_color()
-            };
-            ui.label(RichText::new(text).color(color)).on_hover_text(
-                "Estimated assuming no NULLs; variable-length widths come from pg_stats.avg_width when the table was analyzed.",
-            );
-        });
-        ui.separator();
-
-        if let Some(reason) = unsupported_reason(meta) {
-            error_frame(ui, "This table can't be reordered", &reason);
-            return;
-        }
-
-        ScrollArea::vertical()
-            .id_salt("columns")
-            .auto_shrink([false; 2])
-            .show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 4.0;
-                if column_list(ui, meta, &mut self.order) {
-                    changed = true;
-                }
-            });
-
-        if changed {
-            self.banner = None;
-            self.regenerate();
-        }
-    }
-
-    fn migration_panel(&mut self, ui: &mut Ui) {
-        ui.heading("Migration script");
-        ui.add_space(2.0);
-
-        if self.meta.is_none() {
-            ui.label(RichText::new("Select a table to generate a migration.").weak());
-            return;
-        }
-
-        // Safety warnings.
-        if !self.warnings.is_empty() {
-            egui::CollapsingHeader::new(
-                RichText::new(format!("Safety checks ({})", self.warnings.len())).strong(),
-            )
-            .id_salt("warnings")
-            .default_open(true)
-            .show(ui, |ui| {
-                ScrollArea::vertical()
-                    .id_salt("warnings-scroll")
-                    .max_height(220.0)
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                        for w in &self.warnings {
-                            warning_row(ui, w);
-                        }
-                    });
-            });
-        }
-
-        ui.horizontal(|ui| {
-            if ui
-                .checkbox(&mut self.persisted.verify_row_count, "Verify row count after copy")
-                .on_hover_text("Adds a check that aborts the transaction unless the new table holds exactly as many rows as the old one.")
-                .changed()
-            {
-                self.regenerate();
-            }
-        });
-
-        let has_script = self.script.is_ok();
-        let connected = self.connected().is_some();
-        let idle = self.running.is_none();
-        let ctx = ui.ctx().clone();
-        ui.horizontal_wrapped(|ui| {
-            if ui.add_enabled(has_script, egui::Button::new("📋 Copy")).clicked() {
-                self.copy_script(&ctx);
-            }
-            if ui.add_enabled(has_script, egui::Button::new("💾 Save .sql…")).clicked() {
-                self.save_script(&ctx);
-            }
-            ui.separator();
-            let dry = ui
-                .add_enabled(has_script && connected && idle, egui::Button::new("✔ Dry Run / Validate"))
-                .on_hover_text(
-                    "Runs the complete script inside a transaction and then ROLLBACK. Validates syntax, \
-                     dependencies and data, but takes the same locks and does the same work as the real \
-                     migration while it runs.",
-                );
-            if dry.clicked() {
-                self.start_dry_run();
-            }
-            let danger = self.has_danger();
-            let exec = ui
-                .add_enabled(
-                    has_script && connected && idle && !danger,
-                    egui::Button::new(RichText::new("⚠ Execute Migration…").color(Color32::WHITE))
-                        .fill(Color32::from_rgb(0xb0, 0x30, 0x30)),
-                )
-                .on_disabled_hover_text(if danger {
-                    "Resolve the DANGER items first (a dry run shows the exact error)."
-                } else {
-                    "Connect and generate a script first."
-                });
-            if exec.clicked() {
-                self.confirm = Some(Confirm::default());
-            }
-        });
-
-        if let Some(kind) = self.running {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label(match kind {
-                    ScriptKind::DryRun => "Dry run in progress…",
-                    ScriptKind::Migration => "Migration in progress… the table is locked.",
-                });
-                if ui.button("Cancel").on_hover_text("Ask the server to cancel the running statement; the transaction is rolled back.").clicked() {
-                    self.db.cancel_running_query();
-                }
-            });
-        }
-
-        let mut close_banner = false;
-        if let Some(b) = &self.banner {
-            let (fill, stroke) = if b.ok {
-                (
-                    Color32::from_rgb(0x20, 0x60, 0x30).gamma_multiply(0.35),
-                    Color32::from_rgb(0x40, 0xb0, 0x60),
-                )
-            } else {
-                (
-                    Color32::from_rgb(0x70, 0x20, 0x20).gamma_multiply(0.35),
-                    Color32::from_rgb(0xe0, 0x50, 0x50),
-                )
-            };
-            Frame::new()
-                .fill(fill)
-                .stroke(Stroke::new(1.0, stroke))
-                .corner_radius(CornerRadius::same(4))
-                .inner_margin(Margin::same(8))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
+        let mut close = false;
+        let mut result: Option<Result<QueryStoreChange, String>> = None;
+        let response = egui::Modal::new(Id::unique("query-dialog")).show(ctx, |ui| {
+            ui.set_width(380.0);
+            match dialog {
+                QueryDialog::Rename { old, name, error } => {
+                    ui.heading("Rename saved query");
+                    ui.add_space(6.0);
+                    let edit = ui.add(TextEdit::singleline(name).desired_width(f32::INFINITY));
+                    edit.request_focus();
+                    if let Some(e) = error {
+                        ui.label(RichText::new(e.as_str()).color(RED));
+                    }
+                    ui.add_space(8.0);
+                    let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                     ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(if b.ok { "✔" } else { "✖" })
-                                .color(stroke)
-                                .strong(),
-                        );
-                        ui.label(RichText::new(&b.title).strong());
+                        if ui.button("Cancel").clicked() {
+                            close = true;
+                        }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui.small_button("✖").on_hover_text("Dismiss").clicked() {
-                                close_banner = true;
+                            if ui.button("Rename").clicked() || enter {
+                                match self.app.queries.rename(old, name) {
+                                    Ok(change) => result = Some(Ok(change)),
+                                    Err(e) => *error = Some(e.to_string()),
+                                }
                             }
                         });
                     });
-                    ScrollArea::vertical()
-                        .id_salt("banner")
-                        .max_height(160.0)
-                        .show(ui, |ui| {
-                            ui.add(
-                                egui::Label::new(RichText::new(&b.detail).monospace())
-                                    .selectable(true)
-                                    .wrap(),
-                            );
-                        });
-                });
-        }
-        if close_banner {
-            self.banner = None;
-        }
-
-        ui.add_space(4.0);
-        match &self.script {
-            Ok(sql) => {
-                let dark = ui.visuals().dark_mode;
-                let key = {
-                    use std::hash::{Hash, Hasher};
-                    let mut h = std::collections::hash_map::DefaultHasher::new();
-                    sql.hash(&mut h);
-                    dark.hash(&mut h);
-                    h.finish()
-                };
-                if self.sql_job.as_ref().map(|(k, _)| *k) != Some(key) {
-                    let font = FontId::monospace(12.5);
-                    self.sql_job = Some((key, highlight_sql(sql, font, dark)));
                 }
-                let job = self
-                    .sql_job
-                    .as_ref()
-                    .map(|(_, j)| j.clone())
-                    .unwrap_or_default();
-                let mut layouter = |ui: &Ui, _text: &dyn egui::TextBuffer, _wrap: f32| {
-                    let mut job = job.clone();
-                    job.wrap.max_width = f32::INFINITY;
-                    ui.ctx().fonts_mut(|f| f.layout_job(job))
-                };
-                Frame::new()
-                    .fill(ui.visuals().extreme_bg_color)
-                    .corner_radius(CornerRadius::same(4))
-                    .inner_margin(Margin::same(4))
-                    .show(ui, |ui| {
-                        ScrollArea::both()
-                            .id_salt("sql")
-                            .auto_shrink([false; 2])
-                            .show(ui, |ui| {
-                                let mut text: &str = sql.as_str();
-                                ui.add(
-                                    TextEdit::multiline(&mut text)
-                                        .code_editor()
-                                        .frame(egui::Frame::NONE)
-                                        .desired_width(f32::INFINITY)
-                                        .layouter(&mut layouter),
-                                );
-                            });
+                QueryDialog::Delete(name) => {
+                    ui.heading("Delete saved query?");
+                    ui.add_space(6.0);
+                    ui.label(format!(
+                        "\"{name}\" will be removed from {}. Open tabs keep their copy as an unsaved query.",
+                        self.app.queries.path().display()
+                    ));
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Cancel").clicked() {
+                            close = true;
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.button("Delete").clicked() {
+                                result = Some(self.app.queries.remove(name).map_err(|e| e.to_string()));
+                            }
+                        });
                     });
+                }
             }
-            Err(e) if !e.is_empty() => error_frame(ui, "Cannot generate script", e),
-            Err(_) => {}
+        });
+        if response.should_close() {
+            close = true;
+        }
+        match result {
+            Some(Ok(change)) => {
+                self.app.toasts.success(match &change {
+                    QueryStoreChange::Renamed { name, .. } => format!("Renamed to \"{name}\""),
+                    QueryStoreChange::Deleted(name) => format!("Deleted \"{name}\""),
+                    QueryStoreChange::Saved { name, .. } => format!("Saved \"{name}\""),
+                });
+                self.queries_changed(change);
+                self.query_dialog = None;
+            }
+            Some(Err(e)) => {
+                self.app.toasts.error(e);
+                self.query_dialog = None;
+            }
+            None if close => self.query_dialog = None,
+            None => {}
         }
     }
 
-    fn confirm_dialog(&mut self, ctx: &egui::Context) {
-        // Direct field access (not `self.connected()`) keeps the borrows disjoint.
-        let info = match &self.conn {
-            ConnState::Connected(info) => Some(info),
-            _ => None,
-        };
-        let (Some(confirm), Some(meta), Some(info)) = (&mut self.confirm, &self.meta, info) else {
-            self.confirm = None;
+    fn close_dialog(&mut self, ctx: &egui::Context) {
+        let Some(id) = self.close_request else {
             return;
         };
-        let p = &self.persisted.connection;
-        let mut execute = false;
-        let mut cancel = false;
-
-        let response = egui::Modal::new(Id::unique("confirm-migration")).show(ctx, |ui| {
-            ui.set_width(520.0);
-            ui.heading("⚠ Execute migration?");
+        let Some(title) = self.tabs.iter().find(|t| t.id() == id).map(|t| t.title()) else {
+            self.close_request = None;
+            return;
+        };
+        let mut decision = None;
+        let response = egui::Modal::new(Id::unique("close-tab")).show(ctx, |ui| {
+            ui.set_width(380.0);
+            ui.heading("Discard unsaved changes?");
             ui.add_space(6.0);
-            ui.label(format!(
-                "This rebuilds {}.{} on database \"{}\" at {}:{} as \"{}\". The table and its \
-                 dependent views are dropped and recreated in one transaction; reads and writes are \
-                 blocked until it commits. A temporary table {} is used.",
-                meta.schema, meta.name, info.database, p.host, p.port, info.user, new_table_name(meta)
-            ));
-            ui.add_space(6.0);
-            ui.label(
-                RichText::new("Make sure you have a recent, tested backup of this database before continuing.")
-                    .strong()
-                    .color(Color32::from_rgb(0xe0, 0x60, 0x60)),
-            );
-            ui.add_space(6.0);
-            ui.checkbox(&mut confirm.backup_acknowledged, "I have a recent backup and have reviewed the script");
-            ui.label(format!("Type the table name ({}) to confirm:", meta.name));
-            ui.add(TextEdit::singleline(&mut confirm.typed_name).desired_width(f32::INFINITY));
+            ui.label(format!("\"{title}\" has changes that are not saved."));
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 if ui.button("Cancel").clicked() {
-                    cancel = true;
+                    decision = Some(false);
                 }
-                let ok = confirm.backup_acknowledged && confirm.typed_name.trim() == meta.name;
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui
-                        .add_enabled(
-                            ok,
-                            egui::Button::new(RichText::new("Execute migration").color(Color32::WHITE))
-                                .fill(Color32::from_rgb(0xb0, 0x30, 0x30)),
-                        )
+                        .button(RichText::new("Discard and close").color(RED))
                         .clicked()
                     {
-                        execute = true;
+                        decision = Some(true);
                     }
                 });
             });
         });
-        if response.should_close() {
-            cancel = true;
+        if response.should_close() && decision.is_none() {
+            decision = Some(false);
         }
-        if execute {
-            self.confirm = None;
-            self.start_migration();
-        } else if cancel {
-            self.confirm = None;
+        match decision {
+            Some(true) => {
+                self.close_request = None;
+                self.close_tab(id);
+            }
+            Some(false) => self.close_request = None,
+            None => {}
         }
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum QueryAction {
+    Open,
+    OpenNew,
+    Duplicate,
+    Rename,
+    Delete,
+}
+
 #[cfg(debug_assertions)]
-impl ReorderApp {
+impl WorkbenchApp {
     /// Drive `devtools::DevScript`: wait until idle, run the actions, settle,
     /// screenshot, close.
+    ///
+    /// Actions: `light`, `dark`, `askdelete`, `query=NAME`, `newquery`,
+    /// `tab=N` (activate the N-th tab), `table=SCHEMA.NAME`; anything else is
+    /// passed to the active tab (`optimize`, `reverse`, `dryrun`, `confirm`,
+    /// `run`, `editsql`, `inspect`, `writemode`).
     fn run_dev_script(&mut self, ctx: &egui::Context) {
-        use super::devtools::Action;
-        // Idle: nothing in flight, and a selected table (if any) has loaded.
+        let waiting_for_table = {
+            let Self { tabs, app, .. } = self;
+            tabs.iter_mut()
+                .find_map(downcast::<ColumnReorderTab>)
+                .is_some_and(|t| t.waiting_for_table(app))
+        };
         let idle = !matches!(self.conn, ConnState::Connecting)
-            && (self.connected().is_none() || self.selected.is_none() || self.meta.is_some())
-            && !self.table_loading
+            && !waiting_for_table
             && !self.tables_loading
-            && self.running.is_none();
+            && !self.tabs.iter().any(|t| t.busy());
         let Some(dev) = &mut self.dev else { return };
         ctx.request_repaint();
         if dev.is_done() {
@@ -1557,34 +1690,53 @@ impl ReorderApp {
         if !idle || dev.shot_requested {
             return;
         }
-        if let Some(action) = dev.actions.get(dev.next_action) {
+        if let Some(action) = dev.actions.get(dev.next_action).cloned() {
             dev.next_action += 1;
             dev.settle_frames = 0;
-            match action {
-                Action::Optimize => {
-                    if let Some(meta) = &self.meta {
-                        self.order = optimized_order(meta, &self.order);
-                        self.regenerate();
+            match action.split_once('=') {
+                Some(("query", name)) => {
+                    self.open_saved_query(name, false);
+                }
+                Some(("tab", n)) => {
+                    if let Some(t) = n.parse::<usize>().ok().and_then(|n| self.tabs.get(n)) {
+                        self.active_tab = Some(t.id());
                     }
                 }
-                Action::Reverse => {
-                    self.order.reverse();
-                    self.regenerate();
+                Some(("table", t)) => {
+                    if let Some((schema, name)) = t.split_once('.') {
+                        self.open_table_in_reorderer(TableSummary {
+                            schema: schema.into(),
+                            name: name.into(),
+                        });
+                    }
                 }
-                Action::DryRun => self.start_dry_run(),
-                Action::Confirm => self.confirm = Some(Confirm::default()),
-                Action::AskDelete => {
-                    self.delete_request = self.store.connections().first().map(|c| c.name.clone());
-                }
-                Action::Light | Action::Dark => {
-                    let theme = if matches!(action, Action::Light) {
-                        ThemeChoice::Light
-                    } else {
-                        ThemeChoice::Dark
-                    };
-                    self.persisted.theme = theme;
-                    ctx.set_theme(theme.preference());
-                }
+                _ => match action.as_str() {
+                    "light" | "dark" => {
+                        let theme = if action == "light" {
+                            ThemeChoice::Light
+                        } else {
+                            ThemeChoice::Dark
+                        };
+                        self.persisted.theme = theme;
+                        ctx.set_theme(theme.preference());
+                    }
+                    "askdelete" => {
+                        self.delete_request =
+                            self.store.connections().first().map(|c| c.name.clone());
+                    }
+                    "newquery" => self.new_query(None, String::new()),
+                    other => {
+                        let active = self.active_tab;
+                        let Self { tabs, app, .. } = self;
+                        if let Some(tab) = tabs.iter_mut().find(|t| Some(t.id()) == active) {
+                            if let Some(t) = downcast::<ColumnReorderTab>(tab) {
+                                t.dev_action(other, app);
+                            } else if let Some(t) = downcast::<QueryDashboardTab>(tab) {
+                                t.dev_action(other, app);
+                            }
+                        }
+                    }
+                },
             }
             return;
         }
@@ -1596,55 +1748,7 @@ impl ReorderApp {
     }
 }
 
-fn fmt_duration(d: Duration) -> String {
-    if d.as_secs() >= 60 {
-        format!("{}m {:.1}s", d.as_secs() / 60, (d.as_secs_f64() % 60.0))
-    } else if d.as_millis() >= 1000 {
-        format!("{:.2}s", d.as_secs_f64())
-    } else {
-        format!("{} ms", d.as_millis())
-    }
-}
-
-fn error_frame(ui: &mut Ui, title: &str, detail: &str) {
-    Frame::new()
-        .fill(Color32::from_rgb(0x70, 0x20, 0x20).gamma_multiply(0.3))
-        .stroke(Stroke::new(1.0, Color32::from_rgb(0xe0, 0x50, 0x50)))
-        .corner_radius(CornerRadius::same(4))
-        .inner_margin(Margin::same(8))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(RichText::new(format!("⛔ {title}")).strong());
-            ui.add(
-                egui::Label::new(RichText::new(detail).monospace())
-                    .selectable(true)
-                    .wrap(),
-            );
-        });
-}
-
-fn warning_row(ui: &mut Ui, w: &SafetyWarning) {
-    let (label, color) = match w.severity {
-        Severity::Danger => ("DANGER", Color32::from_rgb(0xe0, 0x50, 0x50)),
-        Severity::Warning => ("WARNING", Color32::from_rgb(0xe0, 0xa0, 0x20)),
-        Severity::Info => ("INFO", Color32::from_rgb(0x50, 0x90, 0xd0)),
-    };
-    Frame::new()
-        .fill(color.gamma_multiply(0.12))
-        .stroke(Stroke::new(1.0, color.gamma_multiply(0.5)))
-        .corner_radius(CornerRadius::same(3))
-        .inner_margin(Margin::symmetric(6, 4))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal_top(|ui| {
-                ui.label(RichText::new(label).small().strong().color(color));
-                ui.add(egui::Label::new(&w.message).wrap());
-            });
-        });
-    ui.add_space(2.0);
-}
-
-impl eframe::App for ReorderApp {
+impl eframe::App for WorkbenchApp {
     fn logic(&mut self, _ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.handle_events();
     }
@@ -1660,7 +1764,7 @@ impl eframe::App for ReorderApp {
             .frame(Frame::side_top_panel(ui.style()).inner_margin(Margin::symmetric(8, 3)))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(&self.status).small());
+                    ui.label(RichText::new(&self.app.status).small());
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.label(
                             RichText::new(concat!(
@@ -1676,41 +1780,65 @@ impl eframe::App for ReorderApp {
                 });
             });
 
-        egui::Panel::left("tables")
+        egui::Panel::left("sidebar")
             .resizable(true)
             .default_size(280.0)
             .size_range(180.0..=500.0)
             .show(ui, |ui| {
                 self.connections_section(ui);
                 ui.separator();
+                self.library_section(ui);
+                ui.separator();
                 self.table_sidebar(ui);
             });
 
-        egui::Panel::right("migration")
-            .resizable(true)
-            .default_size(640.0)
-            .size_range(360.0..=1400.0)
-            .show(ui, |ui| self.migration_panel(ui));
+        egui::CentralPanel::default()
+            .frame(Frame::central_panel(ui.style()).inner_margin(Margin {
+                left: 8,
+                right: 0,
+                top: 4,
+                bottom: 0,
+            }))
+            .show(ui, |ui| self.workspace(ui));
 
-        egui::CentralPanel::default().show(ui, |ui| self.center(ui));
-
-        self.confirm_dialog(&ctx);
+        {
+            let active = self.active_tab;
+            let Self { tabs, app, .. } = self;
+            if let Some(tab) = tabs.iter_mut().find(|t| Some(t.id()) == active) {
+                tab.modals(&ctx, app);
+            }
+        }
         self.delete_dialog(&ctx);
+        self.query_dialog(&ctx);
+        self.close_dialog(&ctx);
+        self.handle_requests();
+        self.app.toasts.show(&ctx);
 
         #[cfg(debug_assertions)]
         self.run_dev_script(&ctx);
 
         // Keep spinners animating while background work is pending.
-        if self.running.is_some()
-            || self.table_loading
-            || self.tables_loading
+        if self.tables_loading
             || matches!(self.conn, ConnState::Connecting)
+            || self.tabs.iter().any(|t| t.busy())
         {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        self.persisted.verify_row_count = self.app.verify_row_count;
+        self.persisted.reorder_open = self
+            .tabs
+            .iter_mut()
+            .any(|t| downcast::<ColumnReorderTab>(t).is_some());
+        self.persisted.open_queries = self
+            .tabs
+            .iter_mut()
+            .filter_map(|t| {
+                downcast::<QueryDashboardTab>(t).and_then(|q| q.saved_name().map(str::to_owned))
+            })
+            .collect();
         eframe::set_value(storage, eframe::APP_KEY, &self.persisted);
     }
 }
@@ -1772,6 +1900,16 @@ mod tests {
         assert!(o.connect, "--connection implies connecting");
         assert_eq!(o.connections_file, Some(PathBuf::from("/tmp/c.toml")));
         assert!(StartupOptions::parse(["--connection".into()], env(&[])).is_err());
+    }
+
+    #[test]
+    fn saved_query_flags() {
+        let args = ["--query", "Big orders", "--queries", "/tmp/q.toml"].map(String::from);
+        let o = StartupOptions::parse(args, env(&[])).unwrap();
+        assert_eq!(o.query.as_deref(), Some("Big orders"));
+        assert_eq!(o.queries_file, Some(PathBuf::from("/tmp/q.toml")));
+        assert!(!o.connect, "--query alone does not connect");
+        assert!(StartupOptions::parse(["--query".into()], env(&[])).is_err());
     }
 
     #[test]

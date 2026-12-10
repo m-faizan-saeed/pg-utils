@@ -19,10 +19,15 @@ eframe = { version = "0.38", default-features = false, features = [
     "x11",
 ] }
 egui = { version = "0.38", default-features = false, features = ["monochrome_emoji_fonts"] }
+# Virtualized, sortable result tables (no image loaders / default features).
+egui_extras = { version = "0.38", default-features = false }
 
 # Database: tokio-postgres + rustls (ring backend). No OpenSSL / native-tls.
 tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "sync", "time", "fs"] }
 tokio-postgres = "0.7.19"
+# Parameter encoding (ToSql) and row streaming; both already used by tokio-postgres.
+bytes = "1"
+futures-util = { version = "0.3", default-features = false }
 tokio-postgres-rustls = "0.14"
 rustls = { version = "0.23.48", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 webpki-roots = "1.0"
@@ -32,7 +37,10 @@ arboard = "3.7"
 rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
 
 serde = { version = "1.0", features = ["derive"] }
+# JSON export and jsonb pretty-printing in the row inspector.
+serde_json = { version = "1.0", features = ["preserve_order"] }
 toml = "1.2.3"
+jiff = "0.2"
 
 [profile.release]
 opt-level = 3

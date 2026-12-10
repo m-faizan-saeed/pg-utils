@@ -2,26 +2,19 @@
 //!
 //! `PG_REORDER_DEV_SCREENSHOT=/path/out.ppm` takes a screenshot of the app's
 //! own framebuffer once the UI is idle and then closes the window.
-//! `PG_REORDER_DEV_ACTIONS=optimize,dryrun` runs those UI actions first.
+//! `PG_REORDER_DEV_ACTIONS=optimize,dryrun` runs those UI actions first
+//! (see `WorkbenchApp::run_dev_script` for the list).
 //! Used to check rendering of real data without driving the desktop.
 
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-pub enum Action {
-    Optimize,
-    Reverse,
-    DryRun,
-    Confirm,
-    AskDelete,
-    Light,
-    Dark,
-}
-
 pub struct DevScript {
     pub path: PathBuf,
-    pub actions: Vec<Action>,
+    /// Actions run in order once the UI is idle, e.g. `optimize`, `dryrun`,
+    /// `query=Big orders`, `run`, `inspect`, `light`.
+    pub actions: Vec<String>,
     pub next_action: usize,
     pub settle_frames: u32,
     pub shot_requested: bool,
@@ -34,16 +27,8 @@ impl DevScript {
         let actions = std::env::var("PG_REORDER_DEV_ACTIONS")
             .unwrap_or_default()
             .split(',')
-            .filter_map(|a| match a.trim() {
-                "optimize" => Some(Action::Optimize),
-                "reverse" => Some(Action::Reverse),
-                "dryrun" => Some(Action::DryRun),
-                "confirm" => Some(Action::Confirm),
-                "askdelete" => Some(Action::AskDelete),
-                "light" => Some(Action::Light),
-                "dark" => Some(Action::Dark),
-                _ => None,
-            })
+            .map(|a| a.trim().to_owned())
+            .filter(|a| !a.is_empty())
             .collect();
         Some(Self {
             path,

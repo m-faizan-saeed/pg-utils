@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 use crate::db::{ConnectionParams, SslMode};
 
 pub const FILE_NAME: &str = "connections.toml";
-pub const APP_DIR: &str = "pg-column-reorder";
+pub use crate::storage::APP_DIR;
 /// Environment variable overriding the connections file location.
 pub const PATH_ENV: &str = "PG_REORDER_CONNECTIONS";
 
@@ -172,20 +172,7 @@ impl ConnectionStore {
     }
 
     fn default_path_from(env: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
-        if let Some(p) = env(PATH_ENV).filter(|p| !p.is_empty()) {
-            return Some(PathBuf::from(p));
-        }
-        let base = if cfg!(windows) {
-            env("APPDATA").map(PathBuf::from)
-        } else if cfg!(target_os = "macos") {
-            env("HOME").map(|h| PathBuf::from(h).join("Library/Application Support"))
-        } else {
-            env("XDG_CONFIG_HOME")
-                .filter(|p| !p.is_empty())
-                .map(PathBuf::from)
-                .or_else(|| env("HOME").map(|h| PathBuf::from(h).join(".config")))
-        }?;
-        Some(base.join(APP_DIR).join(FILE_NAME))
+        crate::storage::config_file_path(PATH_ENV, FILE_NAME, env)
     }
 
     /// Load the store. A missing file is an empty store; an unreadable or
@@ -359,61 +346,11 @@ fn sort(connections: &mut [SavedConnection]) {
 }
 
 fn write_file(path: &Path, connections: &[SavedConnection]) -> Result<(), StoreError> {
-    let io =
-        |what: &str, e: std::io::Error| StoreError::Io(format!("{what} {}: {e}", path.display()));
     let body = toml::to_string(&ConnectionsFile {
         connections: connections.to_vec(),
     })
     .map_err(|e| StoreError::Io(format!("serializing connections: {e}")))?;
-
-    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-        create_private_dir(dir).map_err(|e| io("creating directory for", e))?;
-    }
-    let tmp = path.with_extension("toml.tmp");
-    {
-        use std::io::Write as _;
-        let mut file = open_private(&tmp).map_err(|e| io("writing", e))?;
-        file.write_all(HEADER.as_bytes())
-            .and_then(|()| file.write_all(body.as_bytes()))
-            .and_then(|()| file.sync_all())
-            .map_err(|e| io("writing", e))?;
-    }
-    std::fs::rename(&tmp, path).map_err(|e| io("replacing", e))
-}
-
-#[cfg(unix)]
-fn create_private_dir(dir: &Path) -> std::io::Result<()> {
-    use std::os::unix::fs::DirBuilderExt;
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir)
-}
-
-#[cfg(not(unix))]
-fn create_private_dir(dir: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(dir)
-}
-
-/// Create/truncate a file readable only by the owner (it may hold passwords).
-#[cfg(unix)]
-fn open_private(path: &Path) -> std::io::Result<std::fs::File> {
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-    let file = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(path)?;
-    // `mode` only applies on creation; fix up a pre-existing temp file too.
-    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-    Ok(file)
-}
-
-#[cfg(not(unix))]
-fn open_private(path: &Path) -> std::io::Result<std::fs::File> {
-    // On Windows, files under %APPDATA% are private to the user by default.
-    std::fs::File::create(path)
+    crate::storage::write_private_atomic(path, HEADER, &body).map_err(StoreError::Io)
 }
 
 #[cfg(test)]

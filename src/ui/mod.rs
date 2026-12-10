@@ -3,8 +3,10 @@ pub mod app;
 pub mod devtools;
 pub mod highlight;
 pub mod reorder;
+pub mod tabs;
+pub mod toast;
 
-pub use app::{ReorderApp, StartupOptions, USAGE};
+pub use app::{StartupOptions, USAGE, WorkbenchApp};
 
 /// egui's bundled fonts, plus Hack (the monospace font) as a last-resort
 /// fallback for proportional text: symbols such as `→`, `●` and `▲` exist
@@ -30,6 +32,17 @@ mod glyph_tests {
         ("app.rs", include_str!("app.rs")),
         ("reorder.rs", include_str!("reorder.rs")),
         ("highlight.rs", include_str!("highlight.rs")),
+        ("toast.rs", include_str!("toast.rs")),
+        ("tabs/mod.rs", include_str!("tabs/mod.rs")),
+        (
+            "tabs/column_reorder.rs",
+            include_str!("tabs/column_reorder.rs"),
+        ),
+        (
+            "tabs/query_dashboard.rs",
+            include_str!("tabs/query_dashboard.rs"),
+        ),
+        ("tabs/result_grid.rs", include_str!("tabs/result_grid.rs")),
     ];
 
     #[test]

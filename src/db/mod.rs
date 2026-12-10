@@ -2,11 +2,17 @@
 //!
 //! The UI never touches the database directly. It sends [`DbCommand`]s to a
 //! worker task running on the Tokio runtime and polls [`DbEvent`]s back, so a
-//! slow query can never freeze a frame. Commands are processed one at a time,
-//! in order, on a single connection.
+//! slow query can never freeze a frame.
+//!
+//! Introspection and migration scripts run one at a time, in order, on the
+//! worker's main session. Dashboard queries ([`DbCommand::RunQuery`]) run
+//! concurrently on a small pool of extra sessions with the same credentials,
+//! so a long report never blocks introspection, and each run can be
+//! cancelled on its own.
 
 pub mod introspect;
 
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -21,10 +27,11 @@ use tokio::runtime::Handle;
 use tokio::sync::mpsc;
 use tokio_postgres::error::ErrorPosition;
 use tokio_postgres::tls::{MakeTlsConnect, TlsConnect};
-use tokio_postgres::{CancelToken, Client, Connection, NoTls, Socket};
+use tokio_postgres::{CancelToken, Client, NoTls, Socket};
 use tokio_postgres_rustls::MakeRustlsConnect;
 
 use crate::model::{TableMetadata, TableSummary};
+use crate::query::{QueryOutput, QueryRequest, executor};
 
 /// Oldest server version whose catalogs the introspection queries support.
 pub const MIN_SERVER_VERSION: i32 = 140000;
@@ -139,8 +146,16 @@ pub enum DbCommand {
     Connect(ConnectionParams),
     Disconnect,
     ListTables,
-    LoadTable { schema: String, name: String },
-    RunScript { kind: ScriptKind, sql: String },
+    LoadTable {
+        schema: String,
+        name: String,
+    },
+    RunScript {
+        kind: ScriptKind,
+        sql: String,
+    },
+    /// Run a dashboard query on a pooled session (concurrently).
+    RunQuery(Box<QueryRequest>),
 }
 
 #[derive(Debug)]
@@ -154,6 +169,11 @@ pub enum DbEvent {
     ScriptFinished {
         kind: ScriptKind,
         result: Result<Duration, String>,
+    },
+    QueryFinished {
+        tab: u64,
+        request: u64,
+        result: Result<Box<QueryOutput>, String>,
     },
 }
 
@@ -343,6 +363,7 @@ type Notify = Arc<dyn Fn() + Send + Sync>;
 pub struct DbHandle {
     commands: mpsc::UnboundedSender<DbCommand>,
     canceller: Arc<Mutex<Option<Canceller>>>,
+    pool: Arc<QueryPool>,
     runtime: Handle,
 }
 
@@ -361,6 +382,102 @@ impl DbHandle {
             });
         }
     }
+
+    /// Cancel one dashboard query run (by its request id), if still running.
+    pub fn cancel_query(&self, request: u64) {
+        let canceller = self
+            .pool
+            .running
+            .lock()
+            .ok()
+            .and_then(|r| r.get(&request).cloned());
+        if let Some(c) = canceller {
+            self.runtime.spawn(async move {
+                let _ = c.cancel().await;
+            });
+        }
+    }
+}
+
+// ---- dashboard session pool ---------------------------------------------------------
+
+/// Idle sessions kept for reuse.
+const MAX_IDLE_SESSIONS: usize = 4;
+
+/// Extra sessions for dashboard queries, opened on demand with the main
+/// connection's parameters. A new connect/disconnect bumps `generation`, so
+/// sessions belonging to an old connection are never reused.
+#[derive(Default)]
+struct QueryPool {
+    state: Mutex<PoolState>,
+    /// Cancellers of runs in progress, by request id.
+    running: Mutex<HashMap<u64, Canceller>>,
+}
+
+#[derive(Default)]
+struct PoolState {
+    generation: u64,
+    params: Option<ConnectionParams>,
+    idle: Vec<(Client, Canceller)>,
+}
+
+impl QueryPool {
+    /// Forget all sessions (and cancel running queries); `params` are used
+    /// for new sessions from now on (`None` = disconnected).
+    fn reset(&self, params: Option<ConnectionParams>, runtime: &Handle) {
+        if let Ok(mut s) = self.state.lock() {
+            s.generation += 1;
+            s.params = params;
+            s.idle.clear();
+        }
+        let running: Vec<Canceller> = self
+            .running
+            .lock()
+            .map(|mut r| r.drain().map(|(_, c)| c).collect())
+            .unwrap_or_default();
+        for c in running {
+            runtime.spawn(async move {
+                let _ = c.cancel().await;
+            });
+        }
+    }
+
+    async fn run(&self, request: &QueryRequest) -> Result<QueryOutput, String> {
+        let (generation, params, idle) = {
+            let mut s = self.state.lock().map_err(|_| "session pool unavailable")?;
+            let idle = s.idle.pop();
+            (s.generation, s.params.clone(), idle)
+        };
+        let params = params.ok_or("not connected")?;
+        let (mut client, canceller) = match idle {
+            Some((c, k)) if !c.is_closed() => (c, k),
+            _ => {
+                let (c, k, _) = open_session(&params, |_| {}).await?;
+                (c, k)
+            }
+        };
+        if let Ok(mut r) = self.running.lock() {
+            r.insert(request.request, canceller.clone());
+        }
+        let result = executor::execute(&mut client, request).await;
+        let still_wanted = self
+            .running
+            .lock()
+            .map(|mut r| r.remove(&request.request).is_some())
+            .unwrap_or(false);
+
+        // Reset anything the query changed (SET, temp tables, ...) before reuse.
+        if still_wanted
+            && !client.is_closed()
+            && client.batch_execute("DISCARD ALL").await.is_ok()
+            && let Ok(mut s) = self.state.lock()
+            && s.generation == generation
+            && s.idle.len() < MAX_IDLE_SESSIONS
+        {
+            s.idle.push((client, canceller));
+        }
+        result
+    }
 }
 
 /// Start the worker. `notify` is called after every event so the UI can
@@ -372,18 +489,22 @@ pub fn spawn_worker(
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let (evt_tx, evt_rx) = mpsc::unbounded_channel();
     let canceller = Arc::new(Mutex::new(None));
+    let pool = Arc::new(QueryPool::default());
     let worker = Worker {
         client: None,
         events: evt_tx,
         notify: Arc::new(notify),
         canceller: canceller.clone(),
         generation: Arc::new(AtomicU64::new(0)),
+        pool: pool.clone(),
+        runtime: runtime.clone(),
     };
     runtime.spawn(worker.run(cmd_rx));
     (
         DbHandle {
             commands: cmd_tx,
             canceller,
+            pool,
             runtime: runtime.clone(),
         },
         evt_rx,
@@ -398,6 +519,8 @@ struct Worker {
     /// Incremented on every connect/disconnect so a stale connection task
     /// can't report the loss of a connection that was already replaced.
     generation: Arc<AtomicU64>,
+    pool: Arc<QueryPool>,
+    runtime: Handle,
 }
 
 impl Worker {
@@ -438,6 +561,20 @@ impl Worker {
                     };
                     self.emit(DbEvent::ScriptFinished { kind, result });
                 }
+                DbCommand::RunQuery(request) => {
+                    let pool = self.pool.clone();
+                    let events = self.events.clone();
+                    let notify = self.notify.clone();
+                    tokio::spawn(async move {
+                        let result = pool.run(&request).await.map(Box::new);
+                        let _ = events.send(DbEvent::QueryFinished {
+                            tab: request.tab,
+                            request: request.request,
+                            result,
+                        });
+                        notify();
+                    });
+                }
             }
         }
         self.drop_client();
@@ -446,6 +583,7 @@ impl Worker {
     fn drop_client(&mut self) {
         self.generation.fetch_add(1, Ordering::SeqCst);
         self.client = None;
+        self.pool.reset(None, &self.runtime);
         if let Ok(mut c) = self.canceller.lock() {
             *c = None;
         }
@@ -474,28 +612,22 @@ impl Worker {
         Ok(self.client.as_mut().expect("checked"))
     }
 
-    /// Drive the connection future on its own task; report unexpected loss.
-    fn spawn_connection<T>(&self, connection: Connection<Socket, T>)
-    where
-        T: tokio_postgres::tls::TlsStream + Unpin + Send + 'static,
-    {
-        let generation = self.generation.clone();
-        let mine = generation.load(Ordering::SeqCst);
-        let events = self.events.clone();
-        let notify = self.notify.clone();
-        tokio::spawn(async move {
-            if let Err(e) = connection.await
-                && generation.load(Ordering::SeqCst) == mine
-            {
-                let _ = events.send(DbEvent::Disconnected(Some(format_pg_error(&e, None))));
-                notify();
-            }
-        });
-    }
-
     async fn connect(&mut self, params: ConnectionParams) {
         self.drop_client();
-        match self.open(&params).await {
+        // Report the loss of this session, unless it has been replaced since.
+        let on_lost = {
+            let generation = self.generation.clone();
+            let mine = generation.load(Ordering::SeqCst);
+            let events = self.events.clone();
+            let notify = self.notify.clone();
+            move |message: String| {
+                if generation.load(Ordering::SeqCst) == mine {
+                    let _ = events.send(DbEvent::Disconnected(Some(message)));
+                    notify();
+                }
+            }
+        };
+        match open_session(&params, on_lost).await {
             Ok((client, canceller, tls)) => match server_info(&client, tls).await {
                 Ok(info) if info.version_num < MIN_SERVER_VERSION => {
                     self.emit(DbEvent::ConnectFailed(format!(
@@ -505,6 +637,7 @@ impl Worker {
                 }
                 Ok(info) => {
                     self.client = Some(client);
+                    self.pool.reset(Some(params.clone()), &self.runtime);
                     if let Ok(mut c) = self.canceller.lock() {
                         *c = Some(canceller);
                     }
@@ -515,42 +648,55 @@ impl Worker {
             Err(e) => self.emit(DbEvent::ConnectFailed(e)),
         }
     }
+}
 
-    async fn open(&self, p: &ConnectionParams) -> Result<(Client, Canceller, bool), String> {
-        let mut config = tokio_postgres::Config::new();
-        config
-            .host(&p.host)
-            .port(p.port)
-            .dbname(&p.database)
-            .user(&p.user)
-            .application_name("pg-column-reorder")
-            .connect_timeout(Duration::from_secs(15))
-            .keepalives(true);
-        if !p.password.is_empty() {
-            config.password(&p.password);
+/// Open a session. The connection task runs on its own; `on_lost` is called
+/// with the error if it ends abnormally.
+async fn open_session(
+    p: &ConnectionParams,
+    on_lost: impl FnOnce(String) + Send + 'static,
+) -> Result<(Client, Canceller, bool), String> {
+    let mut config = tokio_postgres::Config::new();
+    config
+        .host(&p.host)
+        .port(p.port)
+        .dbname(&p.database)
+        .user(&p.user)
+        .application_name("pg-column-reorder")
+        .connect_timeout(Duration::from_secs(15))
+        .keepalives(true);
+    if !p.password.is_empty() {
+        config.password(&p.password);
+    }
+
+    let err = |e: tokio_postgres::Error| format_pg_error(&e, None);
+    match p.ssl_mode {
+        SslMode::Disable => {
+            config.ssl_mode(tokio_postgres::config::SslMode::Disable);
+            let (client, connection) = config.connect(NoTls).await.map_err(err)?;
+            tokio::spawn(async move {
+                if let Err(e) = connection.await {
+                    on_lost(format_pg_error(&e, None));
+                }
+            });
+            let canceller = Canceller::Plain(client.cancel_token());
+            Ok((client, canceller, false))
         }
-
-        let err = |e: tokio_postgres::Error| format_pg_error(&e, None);
-        match p.ssl_mode {
-            SslMode::Disable => {
-                config.ssl_mode(tokio_postgres::config::SslMode::Disable);
-                let (client, connection) = config.connect(NoTls).await.map_err(err)?;
-                self.spawn_connection(connection);
-                let canceller = Canceller::Plain(client.cancel_token());
-                Ok((client, canceller, false))
-            }
-            mode => {
-                config.ssl_mode(if mode == SslMode::Prefer {
-                    tokio_postgres::config::SslMode::Prefer
-                } else {
-                    tokio_postgres::config::SslMode::Require
-                });
-                let tls = tls_connector(mode)?;
-                let (client, connection) = config.connect(tls.clone()).await.map_err(err)?;
-                self.spawn_connection(connection);
-                let canceller = Canceller::Tls(client.cancel_token(), tls);
-                Ok((client, canceller, mode != SslMode::Prefer))
-            }
+        mode => {
+            config.ssl_mode(if mode == SslMode::Prefer {
+                tokio_postgres::config::SslMode::Prefer
+            } else {
+                tokio_postgres::config::SslMode::Require
+            });
+            let tls = tls_connector(mode)?;
+            let (client, connection) = config.connect(tls.clone()).await.map_err(err)?;
+            tokio::spawn(async move {
+                if let Err(e) = connection.await {
+                    on_lost(format_pg_error(&e, None));
+                }
+            });
+            let canceller = Canceller::Tls(client.cancel_token(), tls);
+            Ok((client, canceller, mode != SslMode::Prefer))
         }
     }
 }
