@@ -327,6 +327,26 @@ Startup precedence for the connection bar: the last used state, then the last
 used saved connection, then the `PG*` environment variables, then
 `--connection NAME`.
 
+**Auto-reconnect** (a checkbox in the connection bar, on by default, remembered
+between runs): many servers close idle sessions, for example with
+`idle_session_timeout` (`FATAL … 57P05`), a pooler, or an admin script. With
+auto-reconnect on, this no longer disconnects you:
+
+- **The app stays connected.** The status dot turns amber, and the label reads
+  "idle, reopens on use". Hover it to see the server's message.
+- **The session reopens on next use.** When the app next needs the database, it
+  opens a new session with the same settings, trying up to three times over
+  about 4 seconds. The app does not reconnect immediately, so it does not keep
+  an idle session open against the server's policy.
+- **Introspection is retried once** if the session closed under it. Migration
+  scripts and dry runs are never repeated; if a session dies mid-script, the
+  error is shown.
+- **Dashboard sessions** closed while idle in the pool are replaced. A
+  read-only query that failed because its pooled session had just been closed
+  is run once more on a new session.
+- **If reopening fails**, the app disconnects and shows the error. With
+  auto-reconnect off, a closed session disconnects immediately, as before.
+
 SSL modes: `Prefer` and `Require` encrypt the connection but, **like libpq**, do
 not verify the server certificate. `Verify Full` verifies the chain and host name
 against public CAs (webpki-roots). Custom CA files are not supported yet.
@@ -351,6 +371,8 @@ PG_REORDER_TEST_DSN="host=localhost port=5432 user=postgres dbname=postgres" \
   value.
 - The read-only guard must block writes, and the row limit must hold.
 - The worker must run queries concurrently and cancel them.
+- Sessions closed by `idle_session_timeout` or `pg_terminate_backend` must be
+  reopened, and a closed session must still disconnect when auto-reconnect is off.
 
 `tests/live_pg.rs` covers the migration generator:
 

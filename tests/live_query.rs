@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
-use pg_column_reorder::db::{self, ConnectionParams, DbCommand, DbEvent, SslMode};
+use pg_column_reorder::db::{self, ConnectionParams, DbCommand, DbEvent, ScriptKind, SslMode};
 use pg_column_reorder::query::executor::execute;
 use pg_column_reorder::query::{QueryOutput, QueryRequest, compile};
 use tokio_postgres::{Client, NoTls};
@@ -519,4 +519,100 @@ async fn worker_runs_queries_concurrently_and_cancels() {
         } => assert!(e.contains("not connected"), "{e}"),
         other => panic!("unexpected {other:?}"),
     }
+}
+
+/// Sessions closed by the server (`idle_session_timeout`, terminated
+/// backends) are reopened on next use while auto-reconnect is on.
+#[tokio::test(flavor = "multi_thread")]
+async fn closed_sessions_are_reopened() {
+    let Some(dsn) = dsn() else {
+        return;
+    };
+    let (handle, mut events) = db::spawn_worker(&tokio::runtime::Handle::current(), || {});
+    let mut next = async || {
+        tokio::time::timeout(Duration::from_secs(30), events.recv())
+            .await
+            .expect("event timeout")
+            .expect("worker alive")
+    };
+    let script = |sql: &str| DbCommand::RunScript {
+        kind: ScriptKind::DryRun,
+        sql: sql.into(),
+    };
+    let query = |request: u64, sql: &str| {
+        DbCommand::RunQuery(Box::new(QueryRequest {
+            tab: 1,
+            request,
+            sql: sql.into(),
+            types: Vec::new(),
+            params: Vec::new(),
+            read_only: true,
+            max_rows: 10,
+        }))
+    };
+    handle.send(DbCommand::Connect(params_from_dsn(&dsn)));
+    let DbEvent::Connected(_) = next().await else {
+        panic!("connect failed")
+    };
+
+    // The main session times out while idle: reported as closed, not lost.
+    handle.send(script("SET idle_session_timeout = '300ms'"));
+    let DbEvent::ScriptFinished { result: Ok(_), .. } = next().await else {
+        panic!("SET failed")
+    };
+    match next().await {
+        DbEvent::SessionClosed(reason) => assert!(reason.contains("57P05"), "{reason}"),
+        other => panic!("unexpected {other:?}"),
+    }
+    // The next command reopens it and succeeds.
+    handle.send(DbCommand::ListTables);
+    let DbEvent::Reconnecting = next().await else {
+        panic!("expected Reconnecting")
+    };
+    let DbEvent::Reconnected(_) = next().await else {
+        panic!("expected Reconnected")
+    };
+    let DbEvent::Tables(Ok(_)) = next().await else {
+        panic!("tables after reconnect")
+    };
+
+    // A pooled dashboard session killed while idle is replaced transparently.
+    handle.send(query(1, "SELECT pg_backend_pid()"));
+    let pid = match next().await {
+        DbEvent::QueryFinished {
+            result: Ok(out), ..
+        } => out.rows[0][0].text.clone().unwrap(),
+        other => panic!("unexpected {other:?}"),
+    };
+    handle.send(script(&format!("SELECT pg_terminate_backend({pid})")));
+    let DbEvent::ScriptFinished { result: Ok(_), .. } = next().await else {
+        panic!("terminate failed")
+    };
+    handle.send(query(2, "SELECT pg_backend_pid()"));
+    match next().await {
+        DbEvent::QueryFinished {
+            result: Ok(out), ..
+        } => {
+            assert_ne!(out.rows[0][0].text.as_deref(), Some(pid.as_str()))
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+
+    // Auto-reconnect off: a closed session is a disconnect, as before.
+    handle.set_auto_reconnect(false);
+    handle.send(script("SET idle_session_timeout = '300ms'"));
+    let DbEvent::ScriptFinished { result: Ok(_), .. } = next().await else {
+        panic!("SET failed")
+    };
+    match next().await {
+        DbEvent::Disconnected(Some(reason)) => assert!(reason.contains("57P05"), "{reason}"),
+        other => panic!("unexpected {other:?}"),
+    }
+    handle.send(DbCommand::ListTables);
+    let DbEvent::Disconnected(Some(_)) = next().await else {
+        panic!("expected disconnect")
+    };
+    let DbEvent::Tables(Err(_)) = next().await else {
+        panic!("tables must fail")
+    };
 }

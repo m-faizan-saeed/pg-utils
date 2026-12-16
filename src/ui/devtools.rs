@@ -17,6 +17,8 @@ pub struct DevScript {
     pub actions: Vec<String>,
     pub next_action: usize,
     pub settle_frames: u32,
+    /// Set by the `wait=MS` action: no further action before this instant.
+    pub wait_until: Option<std::time::Instant>,
     pub shot_requested: bool,
     pub done: Arc<AtomicBool>,
 }
@@ -35,6 +37,7 @@ impl DevScript {
             actions,
             next_action: 0,
             settle_frames: 0,
+            wait_until: None,
             shot_requested: false,
             done: Arc::new(AtomicBool::new(false)),
         })

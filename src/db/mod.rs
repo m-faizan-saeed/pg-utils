@@ -9,12 +9,18 @@
 //! concurrently on a small pool of extra sessions with the same credentials,
 //! so a long report never blocks introspection, and each run can be
 //! cancelled on its own.
+//!
+//! Servers often close idle sessions (`idle_session_timeout`, poolers, admin
+//! scripts). With auto-reconnect on (the default), losing the main session
+//! is reported as [`DbEvent::SessionClosed`] rather than a disconnect, and
+//! the session is reopened when the next command needs it. Nothing is ever
+//! replayed except read-only work that is safe to repeat.
 
 pub mod introspect;
 
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -164,6 +170,14 @@ pub enum DbEvent {
     ConnectFailed(String),
     /// `Some(reason)` when the connection was lost rather than closed by the user.
     Disconnected(Option<String>),
+    /// The server closed the main session (for example `idle_session_timeout`).
+    /// Auto-reconnect is on, so the connection still counts as open: the
+    /// session is reopened when the next command needs it.
+    SessionClosed(String),
+    /// Reopening the closed main session has started.
+    Reconnecting,
+    /// The main session was reopened with the same settings.
+    Reconnected(ServerInfo),
     Tables(Result<Vec<TableSummary>, String>),
     TableLoaded(Result<Box<TableMetadata>, String>),
     ScriptFinished {
@@ -364,6 +378,7 @@ pub struct DbHandle {
     commands: mpsc::UnboundedSender<DbCommand>,
     canceller: Arc<Mutex<Option<Canceller>>>,
     pool: Arc<QueryPool>,
+    auto_reconnect: Arc<AtomicBool>,
     runtime: Handle,
 }
 
@@ -381,6 +396,12 @@ impl DbHandle {
                 let _ = c.cancel().await;
             });
         }
+    }
+
+    /// Reopen the main session on next use when the server closes it (on by
+    /// default). Off: a closed session is reported as a disconnect.
+    pub fn set_auto_reconnect(&self, on: bool) {
+        self.auto_reconnect.store(on, Ordering::SeqCst);
     }
 
     /// Cancel one dashboard query run (by its request id), if still running.
@@ -449,22 +470,35 @@ impl QueryPool {
             (s.generation, s.params.clone(), idle)
         };
         let params = params.ok_or("not connected")?;
-        let (mut client, canceller) = match idle {
-            Some((c, k)) if !c.is_closed() => (c, k),
+        let (mut client, mut canceller, mut reused) = match idle {
+            Some((c, k)) if !c.is_closed() => (c, k, true),
             _ => {
                 let (c, k, _) = open_session(&params, |_| {}).await?;
-                (c, k)
+                (c, k, false)
             }
         };
-        if let Ok(mut r) = self.running.lock() {
-            r.insert(request.request, canceller.clone());
-        }
-        let result = executor::execute(&mut client, request).await;
-        let still_wanted = self
-            .running
-            .lock()
-            .map(|mut r| r.remove(&request.request).is_some())
-            .unwrap_or(false);
+        let (result, still_wanted) = loop {
+            if let Ok(mut r) = self.running.lock() {
+                r.insert(request.request, canceller.clone());
+            }
+            let result = executor::execute(&mut client, request).await;
+            let still_wanted = self
+                .running
+                .lock()
+                .map(|mut r| r.remove(&request.request).is_some())
+                .unwrap_or(false);
+            // A pooled session the server closed while it sat idle (e.g.
+            // idle_session_timeout) can look alive until it is used. Retry
+            // once on a fresh session, but only read-only runs: they cannot
+            // have changed anything, so running them again is harmless.
+            if result.is_err() && reused && still_wanted && request.read_only && client.is_closed()
+            {
+                let (c, k, _) = open_session(&params, |_| {}).await?;
+                (client, canceller, reused) = (c, k, false);
+                continue;
+            }
+            break (result, still_wanted);
+        };
 
         // Reset anything the query changed (SET, temp tables, ...) before reuse.
         if still_wanted
@@ -490,12 +524,15 @@ pub fn spawn_worker(
     let (evt_tx, evt_rx) = mpsc::unbounded_channel();
     let canceller = Arc::new(Mutex::new(None));
     let pool = Arc::new(QueryPool::default());
+    let auto_reconnect = Arc::new(AtomicBool::new(true));
     let worker = Worker {
         client: None,
+        params: None,
         events: evt_tx,
         notify: Arc::new(notify),
         canceller: canceller.clone(),
         generation: Arc::new(AtomicU64::new(0)),
+        auto_reconnect: auto_reconnect.clone(),
         pool: pool.clone(),
         runtime: runtime.clone(),
     };
@@ -505,20 +542,31 @@ pub fn spawn_worker(
             commands: cmd_tx,
             canceller,
             pool,
+            auto_reconnect,
             runtime: runtime.clone(),
         },
         evt_rx,
     )
 }
 
+/// Delays before each attempt to reopen a closed main session.
+const REOPEN_DELAYS: [Duration; 3] = [
+    Duration::ZERO,
+    Duration::from_secs(1),
+    Duration::from_secs(3),
+];
+
 struct Worker {
     client: Option<Client>,
+    /// Settings of the current connection (kept to reopen the session).
+    params: Option<ConnectionParams>,
     events: mpsc::UnboundedSender<DbEvent>,
     notify: Notify,
     canceller: Arc<Mutex<Option<Canceller>>>,
-    /// Incremented on every connect/disconnect so a stale connection task
-    /// can't report the loss of a connection that was already replaced.
+    /// Incremented whenever the main session is replaced or dropped, so a
+    /// stale connection task can't report the loss of an old session.
     generation: Arc<AtomicU64>,
+    auto_reconnect: Arc<AtomicBool>,
     pool: Arc<QueryPool>,
     runtime: Handle,
 }
@@ -537,25 +585,45 @@ impl Worker {
                     self.drop_client();
                     self.emit(DbEvent::Disconnected(None));
                 }
+                // Introspection is read-only, so it is retried once if the
+                // session turns out to have been closed under it.
                 DbCommand::ListTables => {
-                    let result = match self.live_client() {
-                        Ok(c) => introspect::list_tables(c).await.map_err(|e| e.to_string()),
-                        Err(e) => Err(e),
+                    let mut retried = false;
+                    let result = loop {
+                        let result = match self.session().await {
+                            Ok(c) => introspect::list_tables(c).await.map_err(|e| e.to_string()),
+                            Err(e) => break Err(e),
+                        };
+                        if result.is_err() && !retried && self.can_reopen() {
+                            retried = true;
+                            continue;
+                        }
+                        break result;
                     };
                     self.emit(DbEvent::Tables(result));
                 }
                 DbCommand::LoadTable { schema, name } => {
-                    let result = match self.live_client_mut() {
-                        Ok(c) => introspect::load_table(c, &schema, &name)
-                            .await
-                            .map(Box::new)
-                            .map_err(|e| e.to_string()),
-                        Err(e) => Err(e),
+                    let mut retried = false;
+                    let result = loop {
+                        let result = match self.session().await {
+                            Ok(c) => introspect::load_table(c, &schema, &name)
+                                .await
+                                .map(Box::new)
+                                .map_err(|e| e.to_string()),
+                            Err(e) => break Err(e),
+                        };
+                        if result.is_err() && !retried && self.can_reopen() {
+                            retried = true;
+                            continue;
+                        }
+                        break result;
                     };
                     self.emit(DbEvent::TableLoaded(result));
                 }
+                // Scripts are never repeated: if the session dies mid-run the
+                // error is reported and the next command reopens it.
                 DbCommand::RunScript { kind, sql } => {
-                    let result = match self.live_client() {
+                    let result = match self.session().await {
                         Ok(c) => run_script(c, &sql).await,
                         Err(e) => Err(e),
                     };
@@ -583,51 +651,99 @@ impl Worker {
     fn drop_client(&mut self) {
         self.generation.fetch_add(1, Ordering::SeqCst);
         self.client = None;
+        self.params = None;
         self.pool.reset(None, &self.runtime);
+        self.set_canceller(None);
+    }
+
+    fn set_canceller(&self, canceller: Option<Canceller>) {
         if let Ok(mut c) = self.canceller.lock() {
-            *c = None;
+            *c = canceller;
         }
     }
 
-    fn check_alive(&mut self) -> Result<(), String> {
-        match &self.client {
-            None => Err("not connected".into()),
-            Some(c) if c.is_closed() => {
+    /// The main session, reopened first if the server closed it and
+    /// auto-reconnect is on. Otherwise a closed session is a disconnect.
+    async fn session(&mut self) -> Result<&mut Client, String> {
+        let closed = match &self.client {
+            None => return Err("not connected".into()),
+            Some(c) => c.is_closed(),
+        };
+        if closed {
+            if !self.auto_reconnect.load(Ordering::SeqCst) {
                 self.drop_client();
                 let msg = "the connection to the server was lost".to_owned();
                 self.emit(DbEvent::Disconnected(Some(msg.clone())));
-                Err(msg)
+                return Err(msg);
             }
-            Some(_) => Ok(()),
+            self.emit(DbEvent::Reconnecting);
+            match self.reopen().await {
+                Ok(info) => self.emit(DbEvent::Reconnected(info)),
+                Err(e) => {
+                    self.drop_client();
+                    let msg = format!("the session was closed and reconnecting failed: {e}");
+                    self.emit(DbEvent::Disconnected(Some(msg.clone())));
+                    return Err(msg);
+                }
+            }
         }
+        self.client.as_mut().ok_or_else(|| "not connected".into())
     }
 
-    fn live_client(&mut self) -> Result<&Client, String> {
-        self.check_alive()?;
-        Ok(self.client.as_ref().expect("checked"))
+    /// Whether a failed command can be retried on a reopened session.
+    fn can_reopen(&self) -> bool {
+        self.auto_reconnect.load(Ordering::SeqCst)
+            && self.client.as_ref().is_some_and(Client::is_closed)
     }
 
-    fn live_client_mut(&mut self) -> Result<&mut Client, String> {
-        self.check_alive()?;
-        Ok(self.client.as_mut().expect("checked"))
+    /// Open a new main session with the current settings, retrying a few
+    /// times (a restarting server or a network blip). The dashboard pool is
+    /// left alone: its sessions are independent.
+    async fn reopen(&mut self) -> Result<ServerInfo, String> {
+        let params = self.params.clone().ok_or("not connected")?;
+        let mut last_error = String::new();
+        for delay in REOPEN_DELAYS {
+            tokio::time::sleep(delay).await;
+            self.generation.fetch_add(1, Ordering::SeqCst);
+            match open_session(&params, self.loss_reporter()).await {
+                Ok((client, canceller, tls)) => match server_info(&client, tls).await {
+                    Ok(info) => {
+                        self.client = Some(client);
+                        self.set_canceller(Some(canceller));
+                        return Ok(info);
+                    }
+                    Err(e) => last_error = e,
+                },
+                Err(e) => last_error = e,
+            }
+        }
+        Err(last_error)
+    }
+
+    /// Callback for the connection task of the current session: reports its
+    /// loss, unless the session has been replaced since.
+    fn loss_reporter(&self) -> impl FnOnce(String) + Send + 'static {
+        let generation = self.generation.clone();
+        let mine = generation.load(Ordering::SeqCst);
+        let auto_reconnect = self.auto_reconnect.clone();
+        let events = self.events.clone();
+        let notify = self.notify.clone();
+        move |message: String| {
+            if generation.load(Ordering::SeqCst) == mine {
+                let event = if auto_reconnect.load(Ordering::SeqCst) {
+                    DbEvent::SessionClosed(message)
+                } else {
+                    DbEvent::Disconnected(Some(message))
+                };
+                let _ = events.send(event);
+                notify();
+            }
+        }
     }
 
     async fn connect(&mut self, params: ConnectionParams) {
         self.drop_client();
-        // Report the loss of this session, unless it has been replaced since.
-        let on_lost = {
-            let generation = self.generation.clone();
-            let mine = generation.load(Ordering::SeqCst);
-            let events = self.events.clone();
-            let notify = self.notify.clone();
-            move |message: String| {
-                if generation.load(Ordering::SeqCst) == mine {
-                    let _ = events.send(DbEvent::Disconnected(Some(message)));
-                    notify();
-                }
-            }
-        };
-        match open_session(&params, on_lost).await {
+        match open_session(&params, self.loss_reporter()).await {
             Ok((client, canceller, tls)) => match server_info(&client, tls).await {
                 Ok(info) if info.version_num < MIN_SERVER_VERSION => {
                     self.emit(DbEvent::ConnectFailed(format!(
@@ -638,9 +754,8 @@ impl Worker {
                 Ok(info) => {
                     self.client = Some(client);
                     self.pool.reset(Some(params.clone()), &self.runtime);
-                    if let Ok(mut c) = self.canceller.lock() {
-                        *c = Some(canceller);
-                    }
+                    self.params = Some(params);
+                    self.set_canceller(Some(canceller));
                     self.emit(DbEvent::Connected(info));
                 }
                 Err(e) => self.emit(DbEvent::ConnectFailed(e)),

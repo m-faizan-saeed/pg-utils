@@ -39,6 +39,8 @@ struct Persisted {
     reorder_open: bool,
     /// Saved queries open as tabs, reopened on start.
     open_queries: Vec<String>,
+    /// Reopen the session when the server closes it (idle timeouts).
+    auto_reconnect: bool,
 }
 
 /// Light / dark / follow-the-OS appearance, remembered between runs.
@@ -88,6 +90,7 @@ impl Default for Persisted {
             theme: ThemeChoice::System,
             reorder_open: true,
             open_queries: Vec::new(),
+            auto_reconnect: true,
         }
     }
 }
@@ -257,6 +260,10 @@ pub struct WorkbenchApp {
     persisted: Persisted,
     conn: ConnState,
     conn_error: Option<String>,
+    /// Why the server closed the main session; it reopens on next use.
+    session_closed: Option<String>,
+    /// The closed main session is being reopened.
+    reopening: bool,
 
     store: ConnectionStore,
     /// Saved connection currently loaded in the connection bar.
@@ -346,6 +353,7 @@ impl WorkbenchApp {
 
         let ctx = cc.egui_ctx.clone();
         let (db, events) = db::spawn_worker(&runtime, move || ctx.request_repaint());
+        db.set_auto_reconnect(persisted.auto_reconnect);
         let (file_tx, file_rx) = mpsc::unbounded_channel();
         let mut app = AppContext::new(runtime, db, queries, file_tx);
         app.verify_row_count = persisted.verify_row_count;
@@ -364,6 +372,8 @@ impl WorkbenchApp {
             persisted,
             conn: ConnState::Disconnected,
             conn_error,
+            session_closed: None,
+            reopening: false,
             connection_name: active_connection.clone().unwrap_or_default(),
             active_connection,
             save_password,
@@ -680,6 +690,8 @@ impl WorkbenchApp {
                     self.app.server = Some(info.clone());
                     self.conn = ConnState::Connected(info);
                     self.conn_error = None;
+                    self.session_closed = None;
+                    self.reopening = false;
                     self.reload_tables();
                     self.broadcast(ConnectionChange::Connected);
                 }
@@ -689,8 +701,29 @@ impl WorkbenchApp {
                     self.app.status = "Connection failed".into();
                     self.conn_error = Some(e);
                 }
+                DbEvent::SessionClosed(reason) => {
+                    // Still "connected": the worker reopens the session when
+                    // something needs it, so the server's idle policy holds.
+                    self.app.status =
+                        "The server closed the idle session; it reopens on next use".into();
+                    self.session_closed = Some(reason);
+                }
+                DbEvent::Reconnecting => {
+                    self.reopening = true;
+                    self.app.status = "Reconnecting…".into();
+                }
+                DbEvent::Reconnected(info) => {
+                    self.app.status = format!("Reconnected to {} as {}", info.database, info.user);
+                    self.app.toasts.info("Session reopened");
+                    self.app.server = Some(info.clone());
+                    self.conn = ConnState::Connected(info);
+                    self.session_closed = None;
+                    self.reopening = false;
+                }
                 DbEvent::Disconnected(reason) => {
                     self.conn = ConnState::Disconnected;
+                    self.session_closed = None;
+                    self.reopening = false;
                     self.app.server = None;
                     self.tables_loading = false;
                     self.app.status = "Disconnected".into();
@@ -859,6 +892,19 @@ impl WorkbenchApp {
                     }
                 }
             }
+            if ui
+                .checkbox(&mut self.persisted.auto_reconnect, "Auto-reconnect")
+                .on_hover_text(
+                    "When the server closes the session (for example idle_session_timeout), \
+                     reopen it automatically the next time it is needed. \
+                     Off: a closed session disconnects.",
+                )
+                .changed()
+            {
+                self.app
+                    .db
+                    .set_auto_reconnect(self.persisted.auto_reconnect);
+            }
 
             let (color, text) = match &self.conn {
                 ConnState::Disconnected => (Color32::GRAY, "Disconnected".to_owned()),
@@ -866,19 +912,39 @@ impl WorkbenchApp {
                     (Color32::from_rgb(0xe0, 0xa0, 0x20), "Connecting".to_owned())
                 }
                 ConnState::Connected(i) => (
-                    Color32::from_rgb(0x40, 0xc0, 0x60),
+                    if self.session_closed.is_some() || self.reopening {
+                        Color32::from_rgb(0xe0, 0xa0, 0x20)
+                    } else {
+                        Color32::from_rgb(0x40, 0xc0, 0x60)
+                    },
                     format!(
-                        "{}@{} · PostgreSQL {}{}",
+                        "{}@{} · PostgreSQL {}{}{}",
                         i.user,
                         i.database,
                         i.version.split_whitespace().next().unwrap_or(&i.version),
-                        if i.tls { " · TLS" } else { "" }
+                        if i.tls { " · TLS" } else { "" },
+                        if self.reopening {
+                            " · reconnecting…"
+                        } else if self.session_closed.is_some() {
+                            " · idle, reopens on use"
+                        } else {
+                            ""
+                        }
                     ),
                 ),
             };
             let (rect, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
             ui.painter().circle_filled(rect.center(), 5.0, color);
-            ui.label(text);
+            let label = ui.label(text);
+            if let Some(reason) = &self.session_closed {
+                label.on_hover_text(format!(
+                    "The server closed the session:\n{reason}\n\nIt is reopened automatically \
+                     the next time the app needs it."
+                ));
+            }
+            if self.reopening {
+                ui.spinner();
+            }
         });
 
         if let Some(err) = &self.conn_error {
@@ -1690,12 +1756,25 @@ impl WorkbenchApp {
         if !idle || dev.shot_requested {
             return;
         }
+        if let Some(until) = dev.wait_until {
+            let now = std::time::Instant::now();
+            if now < until {
+                ctx.request_repaint_after(until - now);
+                return;
+            }
+            dev.wait_until = None;
+        }
         if let Some(action) = dev.actions.get(dev.next_action).cloned() {
             dev.next_action += 1;
             dev.settle_frames = 0;
             match action.split_once('=') {
                 Some(("query", name)) => {
                     self.open_saved_query(name, false);
+                }
+                Some(("wait", ms)) => {
+                    let ms = ms.parse().unwrap_or(1000);
+                    dev.wait_until =
+                        Some(std::time::Instant::now() + std::time::Duration::from_millis(ms));
                 }
                 Some(("tab", n)) => {
                     if let Some(t) = n.parse::<usize>().ok().and_then(|n| self.tabs.get(n)) {
@@ -1725,6 +1804,7 @@ impl WorkbenchApp {
                             self.store.connections().first().map(|c| c.name.clone());
                     }
                     "newquery" => self.new_query(None, String::new()),
+                    "refresh" => self.reload_tables(),
                     other => {
                         let active = self.active_tab;
                         let Self { tabs, app, .. } = self;
