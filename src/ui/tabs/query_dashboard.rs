@@ -780,6 +780,10 @@ impl QueryDashboardTab {
     /// Debug-build UI automation (see `ui::devtools`).
     #[cfg(debug_assertions)]
     pub fn dev_action(&mut self, action: &str, app: &mut AppContext) {
+        if let Some(sql) = action.strip_prefix("sql=") {
+            self.draft.sql = sql.to_owned();
+            return;
+        }
         match action {
             "run" => self.run(app),
             "editsql" => self.show_editor = !self.show_editor,

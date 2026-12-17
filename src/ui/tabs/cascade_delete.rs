@@ -362,6 +362,11 @@ impl CascadeDeleteTab {
             .find(|p| matches!(p.job, Job::Scan { .. } | Job::Impact { .. }))
     }
 
+    /// The root table can't change while a scan or script is running.
+    fn root_locked(&self) -> bool {
+        self.scanning().is_some() || self.running_script()
+    }
+
     fn running_script(&self) -> bool {
         self.has_pending(|j| matches!(j, Job::DryRun { .. } | Job::Execute { .. }))
     }
@@ -1016,7 +1021,7 @@ impl CascadeDeleteTab {
     // ---- UI: setup bar ----------------------------------------------------------
 
     fn setup_bar(&mut self, ui: &mut Ui, app: &mut AppContext) {
-        let locked = self.scanning().is_some() || self.running_script();
+        let locked = self.root_locked();
         let problem = self.scan_problem(app);
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("Root table").strong());
@@ -1111,7 +1116,7 @@ impl CascadeDeleteTab {
 
     fn table_picker(&mut self, ui: &mut Ui, app: &AppContext, locked: bool) {
         let text = self.root.as_ref().map_or_else(
-            || "Pick a table…".to_owned(),
+            || "Pick here or in the sidebar…".to_owned(),
             |t| format!("{}.{}", t.schema, t.name),
         );
         let mut picked = None;
@@ -1122,6 +1127,11 @@ impl CascadeDeleteTab {
                 .height(420.0)
                 .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                 .show_ui(ui, |ui| {
+                    ui.label(
+                        RichText::new("Tip: clicking a table in the sidebar also sets the root.")
+                            .small()
+                            .weak(),
+                    );
                     ui.add(
                         TextEdit::singleline(&mut self.table_search)
                             .hint_text("🔍 Search tables")
@@ -2158,7 +2168,7 @@ fn intro(ui: &mut Ui) {
         ui.label(RichText::new("🗑 Cascade Delete / Purge").size(20.0).strong());
         ui.add_space(8.0);
         for line in [
-            "1. Pick the root table and a WHERE condition, then Scan & Preview (read only).",
+            "1. Click the root table in the Tables sidebar (or use the picker), add a WHERE condition, then Scan & Preview (read only).",
             "2. Review the dependency tree and the rows of every affected table; untick rows to keep them.",
             "3. For nullable foreign keys, choose between deleting the referencing rows and detaching them.",
             "4. Check the safety panel, back up, dry run, then execute in one transaction.",
@@ -2605,6 +2615,24 @@ impl ToolTab for CascadeDeleteTab {
 
     fn holds_session(&self) -> bool {
         self.has_pending(|j| matches!(j, Job::Execute { .. }))
+    }
+
+    fn picks_table(&self) -> bool {
+        true
+    }
+
+    fn current_table(&self) -> Option<&TableSummary> {
+        self.root.as_ref()
+    }
+
+    fn table_locked(&self) -> Option<&'static str> {
+        self.root_locked().then_some(
+            "A scan, dry run or purge is running; cancel it or wait before changing the root table.",
+        )
+    }
+
+    fn pick_table(&mut self, table: TableSummary, _app: &mut AppContext) {
+        self.set_root(table);
     }
 
     fn ui(&mut self, ui: &mut Ui, app: &mut AppContext) {

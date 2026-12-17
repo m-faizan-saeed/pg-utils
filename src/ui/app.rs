@@ -17,8 +17,8 @@ use tokio::runtime::Handle;
 use tokio::sync::mpsc;
 
 use super::tabs::{
-    AppContext, CascadeDeleteTab, ColumnReorderTab, ConnectionChange, FileEvent, QueryDashboardTab,
-    RED, ShellRequest, TabBadge, TabId, ToolKind, ToolTab, chip, downcast,
+    AMBER, AppContext, CascadeDeleteTab, ColumnReorderTab, ConnectionChange, FileEvent,
+    QueryDashboardTab, RED, ShellRequest, TabBadge, TabId, ToolKind, ToolTab, chip, downcast,
 };
 use crate::config::{ConnectionStore, SaveOutcome, SavedConnection};
 use crate::db::{self, ConnectionParams, DbCommand, DbEvent, ServerInfo, SslMode};
@@ -117,6 +117,10 @@ pub struct StartupOptions {
     /// Saved queries file location (`--queries FILE`).
     pub queries_file: Option<PathBuf>,
 }
+
+/// Why a tab can't be closed right now.
+const BUSY_TAB: &str =
+    "A migration or purge is running in this tab; it can close once that finishes.";
 
 pub const USAGE: &str = "\
 Usage: pg-column-reorder [OPTIONS]
@@ -285,7 +289,8 @@ pub struct WorkbenchApp {
     query_filter: String,
     query_dialog: Option<QueryDialog>,
     /// Tab with unsaved changes awaiting "discard?" confirmation.
-    close_request: Option<TabId>,
+    /// Tabs with unsaved changes waiting for a "discard?" answer, in order.
+    close_queue: Vec<TabId>,
     #[cfg(debug_assertions)]
     dev: Option<super::devtools::DevScript>,
 }
@@ -385,7 +390,7 @@ impl WorkbenchApp {
             active_tab: None,
             query_filter: String::new(),
             query_dialog: None,
-            close_request: None,
+            close_queue: Vec::new(),
             #[cfg(debug_assertions)]
             dev: super::devtools::DevScript::from_env(),
         };
@@ -628,11 +633,26 @@ impl WorkbenchApp {
         self.active_tab = Some(id);
     }
 
-    fn request_close(&mut self, id: TabId) {
-        match self.tabs.iter().find(|t| t.id() == id) {
-            Some(t) if t.dirty() => self.close_request = Some(id),
-            Some(_) => self.close_tab(id),
-            None => {}
+    /// Close tabs: clean ones at once, ones with unsaved changes after
+    /// asking. Tabs running a migration or purge stay open.
+    fn request_close(&mut self, ids: &[TabId]) {
+        let mut kept = 0;
+        for &id in ids {
+            match self.tabs.iter().find(|t| t.id() == id) {
+                Some(t) if !t.closable() => {}
+                Some(t) if t.holds_session() => kept += 1,
+                Some(t) if t.dirty() => {
+                    if !self.close_queue.contains(&id) {
+                        self.close_queue.push(id);
+                    }
+                }
+                Some(_) => self.close_tab(id),
+                None => {}
+            }
+        }
+        if kept > 0 {
+            self.app.status =
+                format!("{kept} tab(s) left open: a migration or purge is still running in them");
         }
     }
 
@@ -1360,8 +1380,68 @@ impl WorkbenchApp {
             return;
         }
 
-        let selected = self.reorder_tab().and_then(|t| t.selected().cloned());
+        // Clicks go to the active tab when it works on one table, otherwise
+        // they open the table in the Column Reorderer.
+        let target = self
+            .tabs
+            .iter()
+            .find(|t| Some(t.id()) == self.active_tab && t.picks_table());
+        let target_name = target.map(|t| format!("{} {}", t.icon(), t.title()));
+        let locked = target.and_then(|t| t.table_locked());
+        let selected = match target {
+            Some(t) => t.current_table().cloned(),
+            None => self.reorder_tab().and_then(|t| t.selected().cloned()),
+        };
+        Frame::new()
+            .fill(ui.visuals().faint_bg_color)
+            .corner_radius(CornerRadius::same(4))
+            .inner_margin(Margin::symmetric(6, 3))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    match &target_name {
+                        Some(name) => {
+                            ui.label(RichText::new("Click selects for").weak());
+                            ui.label(RichText::new(name).strong());
+                            if locked.is_some() {
+                                chip(ui, "LOCKED", AMBER);
+                            }
+                        }
+                        None => {
+                            ui.label(RichText::new("Click opens in").weak());
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} {}",
+                                    ToolKind::ColumnReorder.icon(),
+                                    ToolKind::ColumnReorder.title()
+                                ))
+                                .strong(),
+                            );
+                        }
+                    }
+                });
+            })
+            .response
+            .on_hover_text(match (&target_name, locked) {
+                (Some(_), Some(why)) => why.to_owned(),
+                (Some(name), None) => format!(
+                    "Clicking a table uses it in the active tab ({name}). Switch tabs to send \
+                     tables to another tool; right-click a table for more."
+                ),
+                (None, _) => "The active tab doesn't work on a single table, so clicking a \
+                              table opens it in the Column Reorderer. Right-click a table for \
+                              more."
+                    .to_owned(),
+            });
+        ui.add_space(4.0);
+        let hover = match (&target_name, locked) {
+            (Some(_), Some(why)) => why.to_owned(),
+            (Some(name), None) => format!("Click to use in {name}; right-click for more"),
+            (None, _) => "Click to open in the Column Reorderer; right-click for more".to_owned(),
+        };
         let filter = self.table_filter.to_lowercase();
+        let mut pick = None;
         let mut open = None;
         let mut query_for = None;
         let mut purge_for = None;
@@ -1397,11 +1477,21 @@ impl WorkbenchApp {
                                 let is_selected = selected.as_ref() == Some(t);
                                 let response = ui
                                     .selectable_label(is_selected, &t.name)
-                                    .on_hover_text("Click to open in the Column Reorderer; right-click for more");
+                                    .on_hover_text(&hover);
                                 if response.clicked() {
-                                    open = Some(t.clone());
+                                    pick = Some(t.clone());
                                 }
                                 response.context_menu(|ui| {
+                                    if let Some(name) = &target_name
+                                        && ui
+                                            .add_enabled(
+                                                locked.is_none(),
+                                                egui::Button::new(format!("Use in {name}")),
+                                            )
+                                            .clicked()
+                                    {
+                                        pick = Some(t.clone());
+                                    }
                                     if ui.button("Open in Column Reorderer").clicked() {
                                         open = Some(t.clone());
                                     }
@@ -1428,8 +1518,25 @@ impl WorkbenchApp {
                     ui.label(RichText::new("No tables found.").weak());
                 }
             });
+        if let Some(t) = pick {
+            if target_name.is_none() {
+                open = Some(t);
+            } else if let Some(why) = locked {
+                self.app.status = why.to_owned();
+            } else if selected.as_ref() != Some(&t) {
+                let active = self.active_tab;
+                let Self { tabs, app, .. } = self;
+                if let Some(tab) = tabs.iter_mut().find(|tab| Some(tab.id()) == active) {
+                    tab.pick_table(t, app);
+                }
+            }
+        }
         if let Some(t) = open {
-            let already = selected.as_ref() == Some(&t);
+            let already = self
+                .reorder_tab()
+                .and_then(|r| r.selected().cloned())
+                .as_ref()
+                == Some(&t);
             if already {
                 self.open_tool(ToolKind::ColumnReorder);
             } else {
@@ -1446,18 +1553,20 @@ impl WorkbenchApp {
 
     fn tab_strip(&mut self, ui: &mut Ui) {
         let mut activate = None;
-        let mut close = None;
+        let mut close: Vec<TabId> = Vec::new();
         let mut new_query = false;
         let mut open_tool = None;
+        let ids: Vec<TabId> = self.tabs.iter().map(|t| t.id()).collect();
         ScrollArea::horizontal()
             .id_salt("tab-strip")
             .auto_shrink([false, true])
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
-                    for tab in &self.tabs {
+                    for (index, tab) in self.tabs.iter().enumerate() {
                         let id = tab.id();
                         let active = self.active_tab == Some(id);
+                        let pinned = tab.holds_session();
                         let visuals = ui.visuals().clone();
                         let frame = Frame::new()
                             .fill(if active {
@@ -1480,56 +1589,89 @@ impl WorkbenchApp {
                                 se: 0,
                             })
                             .inner_margin(Margin::symmetric(6, 3));
-                        let response = frame
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    let badge = tab.badge();
-                                    let title = format!(
-                                        "{} {}{}",
-                                        tab.icon(),
-                                        tab.title(),
-                                        if tab.dirty() { " •" } else { "" }
-                                    );
-                                    let text = if active {
-                                        RichText::new(title).strong()
-                                    } else {
-                                        RichText::new(title)
-                                    };
-                                    let label = ui
-                                        .add(
-                                            egui::Label::new(text)
-                                                .selectable(false)
-                                                .sense(egui::Sense::click()),
-                                        )
-                                        .on_hover_text(tab.tooltip());
-                                    if label.clicked() {
-                                        activate = Some(id);
-                                    }
-                                    if label.middle_clicked() && tab.closable() {
-                                        close = Some(id);
-                                    }
-                                    chip(ui, badge.text(), badge.color());
-                                    if tab.busy() {
-                                        ui.add(egui::Spinner::new().size(12.0));
-                                    }
-                                    if tab.closable()
-                                        && ui
-                                            .add(egui::Button::new("×").small().frame(false))
-                                            .on_hover_text("Close tab (middle-click also works)")
-                                            .clicked()
-                                    {
-                                        close = Some(id);
-                                    }
-                                });
-                            })
+                        // The tab's click area is registered *below* its
+                        // contents, so the close button gets its own clicks.
+                        let response = ui
+                            .scope_builder(
+                                egui::UiBuilder::new()
+                                    .id_salt(("tab", id))
+                                    .sense(egui::Sense::click()),
+                                |ui| {
+                                    frame.show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            let badge = tab.badge();
+                                            let title = format!(
+                                                "{} {}{}",
+                                                tab.icon(),
+                                                tab.title(),
+                                                if tab.dirty() { " •" } else { "" }
+                                            );
+                                            let text = if active {
+                                                RichText::new(title).strong()
+                                            } else {
+                                                RichText::new(title)
+                                            };
+                                            ui.add(egui::Label::new(text).selectable(false));
+                                            chip(ui, badge.text(), badge.color());
+                                            if tab.busy() {
+                                                ui.add(egui::Spinner::new().size(12.0));
+                                            }
+                                            if tab.closable() {
+                                                let button = ui
+                                                    .add_enabled(
+                                                        !pinned,
+                                                        egui::Button::new("×").small().frame(false),
+                                                    )
+                                                    .on_hover_text(
+                                                        "Close tab (Ctrl+W, middle-click)",
+                                                    )
+                                                    .on_disabled_hover_text(BUSY_TAB);
+                                                if button.clicked() {
+                                                    close.push(id);
+                                                }
+                                            }
+                                        });
+                                    });
+                                },
+                            )
                             .response
-                            .interact(egui::Sense::click());
+                            .on_hover_text(tab.tooltip());
                         if response.clicked() {
                             activate = Some(id);
                         }
                         if response.middle_clicked() && tab.closable() {
-                            close = Some(id);
+                            close.push(id);
                         }
+                        response.context_menu(|ui| {
+                            if ui
+                                .add_enabled(tab.closable() && !pinned, egui::Button::new("Close"))
+                                .on_disabled_hover_text(BUSY_TAB)
+                                .clicked()
+                            {
+                                close.push(id);
+                            }
+                            let others: Vec<TabId> =
+                                ids.iter().copied().filter(|&o| o != id).collect();
+                            if ui
+                                .add_enabled(!others.is_empty(), egui::Button::new("Close others"))
+                                .clicked()
+                            {
+                                close.extend(others);
+                            }
+                            let right = &ids[index + 1..];
+                            if ui
+                                .add_enabled(
+                                    !right.is_empty(),
+                                    egui::Button::new("Close tabs to the right"),
+                                )
+                                .clicked()
+                            {
+                                close.extend_from_slice(right);
+                            }
+                            if ui.button("Close all").clicked() {
+                                close.extend_from_slice(&ids);
+                            }
+                        });
                     }
                     ui.menu_button(RichText::new("+").strong(), |ui| {
                         if ui.button("🔍 New query").clicked() {
@@ -1553,8 +1695,8 @@ impl WorkbenchApp {
         if let Some(id) = activate {
             self.active_tab = Some(id);
         }
-        if let Some(id) = close {
-            self.request_close(id);
+        if !close.is_empty() {
+            self.request_close(&close);
         }
         if new_query {
             self.new_query(None, String::new());
@@ -1696,22 +1838,29 @@ impl WorkbenchApp {
     }
 
     fn close_dialog(&mut self, ctx: &egui::Context) {
-        let Some(id) = self.close_request else {
+        let Some(&id) = self.close_queue.first() else {
             return;
         };
         let Some(title) = self.tabs.iter().find(|t| t.id() == id).map(|t| t.title()) else {
-            self.close_request = None;
+            self.close_queue.remove(0);
             return;
         };
+        let more = self.close_queue.len() - 1;
         let mut decision = None;
         let response = egui::Modal::new(Id::unique("close-tab")).show(ctx, |ui| {
             ui.set_width(380.0);
             ui.heading("Discard unsaved changes?");
             ui.add_space(6.0);
             ui.label(format!("\"{title}\" has changes that are not saved."));
+            if more > 0 {
+                ui.label(
+                    RichText::new(format!("{more} more tab(s) with unsaved changes follow."))
+                        .weak(),
+                );
+            }
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                if ui.button("Cancel").clicked() {
+                if ui.button("Keep open").clicked() {
                     decision = Some(false);
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1729,10 +1878,12 @@ impl WorkbenchApp {
         }
         match decision {
             Some(true) => {
-                self.close_request = None;
+                self.close_queue.remove(0);
                 self.close_tab(id);
             }
-            Some(false) => self.close_request = None,
+            Some(false) => {
+                self.close_queue.remove(0);
+            }
             None => {}
         }
     }
@@ -1753,7 +1904,9 @@ impl WorkbenchApp {
     /// screenshot, close.
     ///
     /// Actions: `light`, `dark`, `askdelete`, `query=NAME`, `newquery`,
-    /// `tab=N` (activate the N-th tab), `table=SCHEMA.NAME`; anything else is
+    /// `tab=N` (activate the N-th tab), `table=SCHEMA.NAME`, `purge=SCHEMA.NAME`,
+    /// `click=X:Y` / `rclick=X:Y` / `mclick=X:Y` (synthetic mouse clicks, in
+    /// screenshot pixels), `ctrlw`, `wait=MS`; anything else is
     /// passed to the active tab (`optimize`, `reverse`, `dryrun`, `confirm`,
     /// `run`, `editsql`, `inspect`, `writemode`).
     fn run_dev_script(&mut self, ctx: &egui::Context) {
@@ -1773,7 +1926,7 @@ impl WorkbenchApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             return;
         }
-        if !idle || dev.shot_requested {
+        if !idle || dev.shot_requested || !dev.input.is_empty() {
             return;
         }
         if let Some(until) = dev.wait_until {
@@ -1795,6 +1948,16 @@ impl WorkbenchApp {
                     let ms = ms.parse().unwrap_or(1000);
                     dev.wait_until =
                         Some(std::time::Instant::now() + std::time::Duration::from_millis(ms));
+                }
+                Some((kind @ ("click" | "rclick" | "mclick"), pos)) => {
+                    if let Some(pos) = super::devtools::DevScript::parse_pos(pos) {
+                        let button = match kind {
+                            "rclick" => egui::PointerButton::Secondary,
+                            "mclick" => egui::PointerButton::Middle,
+                            _ => egui::PointerButton::Primary,
+                        };
+                        dev.queue_click(pos, button);
+                    }
                 }
                 Some(("tab", n)) => {
                     if let Some(t) = n.parse::<usize>().ok().and_then(|n| self.tabs.get(n)) {
@@ -1832,6 +1995,7 @@ impl WorkbenchApp {
                             self.store.connections().first().map(|c| c.name.clone());
                     }
                     "newquery" => self.new_query(None, String::new()),
+                    "ctrlw" => dev.queue_key(egui::Key::W, egui::Modifiers::COMMAND),
                     "refresh" => self.reload_tables(),
                     other => {
                         let active = self.active_tab;
@@ -1859,12 +2023,47 @@ impl WorkbenchApp {
 }
 
 impl eframe::App for WorkbenchApp {
+    #[cfg(debug_assertions)]
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        if let Some(batch) = self.dev.as_mut().and_then(|d| d.input.pop_front()) {
+            // Positions are screenshot pixels; egui wants points.
+            let ppp = ctx.pixels_per_point();
+            raw_input.events.extend(batch.into_iter().map(|e| match e {
+                egui::Event::PointerMoved(p) => {
+                    egui::Event::PointerMoved((p.to_vec2() / ppp).to_pos2())
+                }
+                egui::Event::PointerButton {
+                    pos,
+                    button,
+                    pressed,
+                    modifiers,
+                } => egui::Event::PointerButton {
+                    pos: (pos.to_vec2() / ppp).to_pos2(),
+                    button,
+                    pressed,
+                    modifiers,
+                },
+                other => other,
+            }));
+            ctx.request_repaint();
+        }
+    }
+
     fn logic(&mut self, _ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.handle_events();
     }
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+
+        // Ctrl+W closes the active tab (not while a dialog is open).
+        let close_shortcut = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::W);
+        if ctx.memory(|m| m.top_modal_layer().is_none())
+            && ctx.input_mut(|i| i.consume_shortcut(&close_shortcut))
+            && let Some(id) = self.active_tab
+        {
+            self.request_close(&[id]);
+        }
 
         egui::Panel::top("connection")
             .frame(Frame::side_top_panel(ui.style()).inner_margin(Margin::symmetric(8, 6)))

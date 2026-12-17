@@ -21,6 +21,9 @@ pub struct DevScript {
     pub wait_until: Option<std::time::Instant>,
     pub shot_requested: bool,
     pub done: Arc<AtomicBool>,
+    /// Synthetic input, one batch per frame (`click=X:Y`, `rclick=X:Y`,
+    /// `ctrlw`), fed through `eframe::App::raw_input_hook`.
+    pub input: std::collections::VecDeque<Vec<egui::Event>>,
 }
 
 impl DevScript {
@@ -40,7 +43,42 @@ impl DevScript {
             wait_until: None,
             shot_requested: false,
             done: Arc::new(AtomicBool::new(false)),
+            input: Default::default(),
         })
+    }
+
+    /// Queue a pointer click at `pos` (screenshot pixels): move, press, release on
+    /// separate frames, like a real mouse.
+    pub fn queue_click(&mut self, pos: egui::Pos2, button: egui::PointerButton) {
+        let press = |pressed| egui::Event::PointerButton {
+            pos,
+            button,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        self.input.push_back(vec![egui::Event::PointerMoved(pos)]);
+        self.input.push_back(vec![press(true)]);
+        self.input.push_back(vec![press(false)]);
+        self.input.push_back(Vec::new());
+    }
+
+    /// Queue a key press with modifiers.
+    pub fn queue_key(&mut self, key: egui::Key, modifiers: egui::Modifiers) {
+        let event = |pressed| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers,
+        };
+        self.input.push_back(vec![event(true)]);
+        self.input.push_back(vec![event(false)]);
+    }
+
+    /// Parse `X:Y` (screenshot pixels; the action list itself is comma separated).
+    pub fn parse_pos(s: &str) -> Option<egui::Pos2> {
+        let (x, y) = s.split_once(':')?;
+        Some(egui::pos2(x.trim().parse().ok()?, y.trim().parse().ok()?))
     }
 
     pub fn screenshot_command(&self) -> egui::ViewportCommand {

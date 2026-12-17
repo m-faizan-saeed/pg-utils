@@ -302,6 +302,22 @@ pub trait ToolTab: Any {
     fn holds_session(&self) -> bool {
         false
     }
+    /// The tab works on one table, chosen by clicking it in the sidebar's
+    /// table list while the tab is active.
+    fn picks_table(&self) -> bool {
+        false
+    }
+    /// The table the tab works on (highlighted in the sidebar).
+    fn current_table(&self) -> Option<&TableSummary> {
+        None
+    }
+    /// Why the table can't be changed right now (work in progress).
+    fn table_locked(&self) -> Option<&'static str> {
+        None
+    }
+    /// Use `table` (a sidebar click). Only called when `picks_table()` and
+    /// not `table_locked()`.
+    fn pick_table(&mut self, _table: TableSummary, _app: &mut AppContext) {}
     /// Draw the tab's content (only called for the active tab).
     fn ui(&mut self, ui: &mut Ui, app: &mut AppContext);
     /// Modal dialogs (only called for the active tab).

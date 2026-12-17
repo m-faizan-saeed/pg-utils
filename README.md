@@ -25,7 +25,10 @@ everything that was attached to the old one.
 
 - **Tabs**: each tab shows its icon and a badge, `Tool` or `Query`. A spinner
   appears while the tab is working, and `•` marks unsaved changes. Close a tab
-  with `×` or a middle-click; if it has unsaved edits, you are asked first. **+** opens a tool,
+  with `×`, a middle-click or Ctrl+W; right-click a tab for *Close*, *Close
+  others*, *Close tabs to the right* and *Close all*. Tabs with unsaved edits
+  ask first, one at a time. A tab running a migration or a purge stays open until
+  that finishes. **+** opens a tool,
   a saved query, or a new blank query. The Column Reorderer is a single tab; you
   can open any number of query tabs and Cascade Delete tabs. The open tabs are restored at the next
   start.
@@ -33,6 +36,13 @@ everything that was attached to the old one.
   explorer serve every tab. When you connect, disconnect or switch databases,
   every tab is told. Query tabs run on their own pooled sessions, so a long
   dashboard query doesn't block the reorderer, and the reverse holds too.
+- **Table explorer** (sidebar): clicking a table sends it to the active tab
+  when that tab works on one table: the Column Reorderer loads it, and a Cascade
+  Delete tab makes it the root table. The line above the list names the tab
+  that receives the click, and the tab's current table is highlighted. When
+  the active tab is a query (or no tab is open), a click opens the table in the
+  Column Reorderer. While a migration, scan or purge is running, the tab's table
+  is locked and the click is refused.
 - **Tools & Saved Queries** (sidebar): launches the tools and lists the saved
   queries grouped by folder. Click a query to open it, or to focus it if it is
   already open. Right-click a query for *Open in new tab*, *Duplicate*,
@@ -188,8 +198,9 @@ Deleting a row that other tables reference usually fails (`RESTRICT` /
 `NO ACTION`) or silently removes far more than expected (`ON DELETE CASCADE`).
 This tool shows the full impact first and deletes in a safe, explicit order.
 
-1. **Select**: pick the root table (searchable, or right-click a table in the
-   explorer), type a `WHERE` condition and a row limit (default 1000), then
+1. **Select**: click the root table in the sidebar's table explorer while the
+   tab is active (or use the searchable picker, or right-click a table and choose
+   *Cascade delete / purge rows…* for a new tab), type a `WHERE` condition and a row limit (default 1000), then
    **Scan & Preview** (Ctrl+Enter). An empty `WHERE` is refused unless *Allow
    unfiltered* is ticked. A `;` outside strings and comments, unbalanced
    parentheses and unterminated strings are rejected.

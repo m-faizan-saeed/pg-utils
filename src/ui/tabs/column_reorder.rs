@@ -617,6 +617,24 @@ impl ToolTab for ColumnReorderTab {
         self.running.is_some()
     }
 
+    fn picks_table(&self) -> bool {
+        true
+    }
+
+    fn current_table(&self) -> Option<&TableSummary> {
+        self.selected.as_ref()
+    }
+
+    fn table_locked(&self) -> Option<&'static str> {
+        self.running
+            .is_some()
+            .then_some("A migration is running; the table can change once it finishes.")
+    }
+
+    fn pick_table(&mut self, table: TableSummary, app: &mut AppContext) {
+        self.select_table(table, app);
+    }
+
     fn ui(&mut self, ui: &mut Ui, app: &mut AppContext) {
         egui::Panel::right(("migration", self.id))
             .resizable(true)
