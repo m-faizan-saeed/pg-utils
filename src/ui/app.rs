@@ -17,8 +17,8 @@ use tokio::runtime::Handle;
 use tokio::sync::mpsc;
 
 use super::tabs::{
-    AppContext, ColumnReorderTab, ConnectionChange, FileEvent, QueryDashboardTab, RED,
-    ShellRequest, TabBadge, TabId, ToolKind, ToolTab, chip, downcast,
+    AppContext, CascadeDeleteTab, ColumnReorderTab, ConnectionChange, FileEvent, QueryDashboardTab,
+    RED, ShellRequest, TabBadge, TabId, ToolKind, ToolTab, chip, downcast,
 };
 use crate::config::{ConnectionStore, SaveOutcome, SavedConnection};
 use crate::db::{self, ConnectionParams, DbCommand, DbEvent, ServerInfo, SslMode};
@@ -277,7 +277,6 @@ pub struct WorkbenchApp {
     /// database clears everything tied to the old one.
     last_target: Option<(String, u16, String, String)>,
 
-    tables: Vec<TableSummary>,
     tables_loading: bool,
     table_filter: String,
 
@@ -380,7 +379,6 @@ impl WorkbenchApp {
             delete_request: None,
             last_target: None,
             store,
-            tables: Vec::new(),
             tables_loading: false,
             table_filter: String::new(),
             tabs: Vec::new(),
@@ -445,7 +443,7 @@ impl WorkbenchApp {
 
     /// Forget everything that belongs to the previous database.
     fn reset_database_state(&mut self) {
-        self.tables.clear();
+        self.app.tables.clear();
         self.broadcast(ConnectionChange::TargetChanged);
     }
 
@@ -567,12 +565,11 @@ impl WorkbenchApp {
     /// Open (or focus, for single-instance tools) a tool; returns its tab id.
     fn open_tool(&mut self, kind: ToolKind) -> TabId {
         if kind.single_instance() {
-            let existing = match kind {
-                ToolKind::ColumnReorder => self.tabs.iter_mut().find_map(|t| {
-                    let id = t.id();
-                    downcast::<ColumnReorderTab>(t).map(|_| id)
-                }),
-            };
+            let existing = self
+                .tabs
+                .iter()
+                .find(|t| t.tool_kind() == Some(kind))
+                .map(|t| t.id());
             if let Some(id) = existing {
                 self.active_tab = Some(id);
                 return id;
@@ -663,6 +660,14 @@ impl WorkbenchApp {
         }
     }
 
+    /// Open a new cascade-delete tab with `table` as its root table.
+    fn open_cascade_delete(&mut self, table: TableSummary) {
+        let id = self.open_tool(ToolKind::CascadeDelete);
+        if let Some(t) = self.tab_mut(id).and_then(downcast::<CascadeDeleteTab>) {
+            t.preselect(table);
+        }
+    }
+
     fn new_query_for_table(&mut self, table: &TableSummary) {
         let sql = format!(
             "SELECT *\nFROM {}\nLIMIT {{{{limit_rows:int=100}}}}",
@@ -737,7 +742,7 @@ impl WorkbenchApp {
                     match result {
                         Ok(t) => {
                             self.app.status = format!("{} tables", t.len());
-                            self.tables = t;
+                            self.app.tables = t;
                         }
                         Err(e) => self.conn_error = Some(format!("Listing tables failed: {e}")),
                     }
@@ -1167,8 +1172,8 @@ impl WorkbenchApp {
         for kind in ToolKind::ALL {
             let is_active = self
                 .tabs
-                .iter_mut()
-                .any(|t| Some(t.id()) == active && downcast::<ColumnReorderTab>(t).is_some());
+                .iter()
+                .any(|t| Some(t.id()) == active && t.tool_kind() == Some(kind));
             if ui
                 .selectable_label(is_active, format!("{}  {}", kind.icon(), kind.title()))
                 .on_hover_text(kind.description())
@@ -1359,14 +1364,15 @@ impl WorkbenchApp {
         let filter = self.table_filter.to_lowercase();
         let mut open = None;
         let mut query_for = None;
+        let mut purge_for = None;
         ScrollArea::vertical()
             .id_salt("tables")
             .auto_shrink([false; 2])
             .show(ui, |ui| {
                 let mut i = 0;
-                while i < self.tables.len() {
-                    let schema = self.tables[i].schema.clone();
-                    let group: Vec<&TableSummary> = self.tables[i..]
+                while i < self.app.tables.len() {
+                    let schema = self.app.tables[i].schema.clone();
+                    let group: Vec<&TableSummary> = self.app.tables[i..]
                         .iter()
                         .take_while(|t| t.schema == schema)
                         .collect();
@@ -1402,11 +1408,23 @@ impl WorkbenchApp {
                                     if ui.button("New query from this table").clicked() {
                                         query_for = Some(t.clone());
                                     }
+                                    if ui
+                                        .button(format!(
+                                            "{} Cascade delete / purge rows…",
+                                            ToolKind::CascadeDelete.icon()
+                                        ))
+                                        .on_hover_text(
+                                            "Open the Cascade Delete tool with this table as the root",
+                                        )
+                                        .clicked()
+                                    {
+                                        purge_for = Some(t.clone());
+                                    }
                                 });
                             }
                         });
                 }
-                if self.tables.is_empty() && !self.tables_loading {
+                if self.app.tables.is_empty() && !self.tables_loading {
                     ui.label(RichText::new("No tables found.").weak());
                 }
             });
@@ -1420,6 +1438,9 @@ impl WorkbenchApp {
         }
         if let Some(t) = query_for {
             self.new_query_for_table(&t);
+        }
+        if let Some(t) = purge_for {
+            self.open_cascade_delete(t);
         }
     }
 
@@ -1570,7 +1591,7 @@ impl WorkbenchApp {
             }
             None => {
                 let mut new_query = false;
-                let mut open_reorder = false;
+                let mut open_kind = None;
                 ui.vertical_centered(|ui| {
                     ui.add_space(ui.available_height() / 3.0);
                     ui.label(RichText::new("No open tabs").size(18.0).weak());
@@ -1578,22 +1599,21 @@ impl WorkbenchApp {
                     if ui.button("🔍 New query").clicked() {
                         new_query = true;
                     }
-                    if ui
-                        .button(format!(
-                            "{} {}",
-                            ToolKind::ColumnReorder.icon(),
-                            ToolKind::ColumnReorder.title()
-                        ))
-                        .clicked()
-                    {
-                        open_reorder = true;
+                    for kind in ToolKind::ALL {
+                        if ui
+                            .button(format!("{} {}", kind.icon(), kind.title()))
+                            .on_hover_text(kind.description())
+                            .clicked()
+                        {
+                            open_kind = Some(kind);
+                        }
                     }
                 });
                 if new_query {
                     self.new_query(None, String::new());
                 }
-                if open_reorder {
-                    self.open_tool(ToolKind::ColumnReorder);
+                if let Some(kind) = open_kind {
+                    self.open_tool(kind);
                 }
             }
         }
@@ -1789,6 +1809,14 @@ impl WorkbenchApp {
                         });
                     }
                 }
+                Some(("purge", t)) => {
+                    if let Some((schema, name)) = t.split_once('.') {
+                        self.open_cascade_delete(TableSummary {
+                            schema: schema.into(),
+                            name: name.into(),
+                        });
+                    }
+                }
                 _ => match action.as_str() {
                     "light" | "dark" => {
                         let theme = if action == "light" {
@@ -1812,6 +1840,8 @@ impl WorkbenchApp {
                             if let Some(t) = downcast::<ColumnReorderTab>(tab) {
                                 t.dev_action(other, app);
                             } else if let Some(t) = downcast::<QueryDashboardTab>(tab) {
+                                t.dev_action(other, app);
+                            } else if let Some(t) = downcast::<CascadeDeleteTab>(tab) {
                                 t.dev_action(other, app);
                             }
                         }

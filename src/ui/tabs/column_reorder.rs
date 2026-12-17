@@ -598,6 +598,10 @@ impl ToolTab for ColumnReorderTab {
         TabBadge::Tool
     }
 
+    fn tool_kind(&self) -> Option<ToolKind> {
+        Some(ToolKind::ColumnReorder)
+    }
+
     fn tooltip(&self) -> String {
         match &self.selected {
             Some(t) => format!("{} · {}.{}", self.title(), t.schema, t.name),

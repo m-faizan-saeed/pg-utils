@@ -15,7 +15,6 @@ use egui::{
     ScrollArea, Stroke, TextEdit, Ui,
 };
 
-use super::result_grid::ResultGrid;
 use super::{
     AMBER, AppContext, ConnectionChange, GREEN, RED, SaveFile, ShellRequest, TabBadge, TabId,
     ToolTab, chip, error_frame,
@@ -26,6 +25,7 @@ use crate::query::{CompiledQuery, ParamType, QueryRequest, TemplateError, compil
 use crate::storage::queries::{QueryStoreChange, SavedQuery};
 use crate::ui::highlight::highlight_sql;
 use crate::ui::tabs::column_reorder::fmt_duration;
+use crate::ui::widgets::data_table::DataTable;
 
 /// Where and how the current results were produced.
 struct RunInfo {
@@ -49,7 +49,7 @@ pub struct QueryDashboardTab {
     running: Option<u64>,
     run_started: Option<Instant>,
     error: Option<String>,
-    grid: Option<ResultGrid>,
+    grid: Option<DataTable>,
     run_info: Option<RunInfo>,
     save_error: Option<String>,
     /// Highlighted editor text, keyed by (text hash, dark mode, wrap width).
@@ -951,7 +951,7 @@ impl ToolTab for QueryDashboardTab {
                     fmt_duration(output.elapsed)
                 );
                 self.error = None;
-                self.grid = Some(ResultGrid::new(*output, request));
+                self.grid = Some(DataTable::new(*output, request));
             }
             Err(e) => {
                 app.status = format!("\"{}\" failed", self.title());

@@ -16,6 +16,7 @@
 //! the session is reopened when the next command needs it. Nothing is ever
 //! replayed except read-only work that is safe to repeat.
 
+pub mod fk_graph;
 pub mod introspect;
 
 use std::collections::HashMap;
@@ -162,6 +163,8 @@ pub enum DbCommand {
     },
     /// Run a dashboard query on a pooled session (concurrently).
     RunQuery(Box<QueryRequest>),
+    /// Run a cascade-delete operation on a pooled session (concurrently).
+    Purge(Box<fk_graph::PurgeRequest>),
 }
 
 #[derive(Debug)]
@@ -188,6 +191,11 @@ pub enum DbEvent {
         tab: u64,
         request: u64,
         result: Result<Box<QueryOutput>, String>,
+    },
+    PurgeFinished {
+        tab: u64,
+        request: u64,
+        result: Result<Box<fk_graph::PurgeResponse>, String>,
     },
 }
 
@@ -422,6 +430,18 @@ impl DbHandle {
 
 // ---- dashboard session pool ---------------------------------------------------------
 
+/// Work done on a pooled session.
+#[derive(Clone, Copy)]
+enum Work<'a> {
+    Query(&'a QueryRequest),
+    Purge(&'a fk_graph::PurgeRequest),
+}
+
+enum Output {
+    Query(QueryOutput),
+    Purge(fk_graph::PurgeResponse),
+}
+
 /// Idle sessions kept for reuse.
 const MAX_IDLE_SESSIONS: usize = 4;
 
@@ -464,6 +484,30 @@ impl QueryPool {
     }
 
     async fn run(&self, request: &QueryRequest) -> Result<QueryOutput, String> {
+        match self.with_session(Work::Query(request)).await? {
+            Output::Query(out) => Ok(out),
+            Output::Purge(_) => Err("internal error: unexpected purge result".into()),
+        }
+    }
+
+    async fn purge(
+        &self,
+        request: &fk_graph::PurgeRequest,
+    ) -> Result<fk_graph::PurgeResponse, String> {
+        match self.with_session(Work::Purge(request)).await? {
+            Output::Purge(out) => Ok(out),
+            Output::Query(_) => Err("internal error: unexpected query result".into()),
+        }
+    }
+
+    /// Run `work` on a pooled session registered for cancellation under
+    /// its request id. Work that changes nothing is retried once on a
+    /// fresh session when a reused one turns out to be closed.
+    async fn with_session(&self, work: Work<'_>) -> Result<Output, String> {
+        let (request, repeatable) = match work {
+            Work::Query(r) => (r.request, r.read_only),
+            Work::Purge(r) => (r.request, r.op.is_repeatable()),
+        };
         let (generation, params, idle) = {
             let mut s = self.state.lock().map_err(|_| "session pool unavailable")?;
             let idle = s.idle.pop();
@@ -479,20 +523,22 @@ impl QueryPool {
         };
         let (result, still_wanted) = loop {
             if let Ok(mut r) = self.running.lock() {
-                r.insert(request.request, canceller.clone());
+                r.insert(request, canceller.clone());
             }
-            let result = executor::execute(&mut client, request).await;
+            let result = match work {
+                Work::Query(r) => executor::execute(&mut client, r).await.map(Output::Query),
+                Work::Purge(r) => fk_graph::run(&mut client, &r.op).await.map(Output::Purge),
+            };
             let still_wanted = self
                 .running
                 .lock()
-                .map(|mut r| r.remove(&request.request).is_some())
+                .map(|mut r| r.remove(&request).is_some())
                 .unwrap_or(false);
             // A pooled session the server closed while it sat idle (e.g.
             // idle_session_timeout) can look alive until it is used. Retry
-            // once on a fresh session, but only read-only runs: they cannot
-            // have changed anything, so running them again is harmless.
-            if result.is_err() && reused && still_wanted && request.read_only && client.is_closed()
-            {
+            // once on a fresh session, but only work that cannot have
+            // changed anything, so running it again is harmless.
+            if result.is_err() && reused && still_wanted && repeatable && client.is_closed() {
                 let (c, k, _) = open_session(&params, |_| {}).await?;
                 (client, canceller, reused) = (c, k, false);
                 continue;
@@ -500,7 +546,7 @@ impl QueryPool {
             break (result, still_wanted);
         };
 
-        // Reset anything the query changed (SET, temp tables, ...) before reuse.
+        // Reset anything the work changed (SET, temp tables, ...) before reuse.
         if still_wanted
             && !client.is_closed()
             && client.batch_execute("DISCARD ALL").await.is_ok()
@@ -636,6 +682,20 @@ impl Worker {
                     tokio::spawn(async move {
                         let result = pool.run(&request).await.map(Box::new);
                         let _ = events.send(DbEvent::QueryFinished {
+                            tab: request.tab,
+                            request: request.request,
+                            result,
+                        });
+                        notify();
+                    });
+                }
+                DbCommand::Purge(request) => {
+                    let pool = self.pool.clone();
+                    let events = self.events.clone();
+                    let notify = self.notify.clone();
+                    tokio::spawn(async move {
+                        let result = pool.purge(&request).await.map(Box::new);
+                        let _ = events.send(DbEvent::PurgeFinished {
                             tab: request.tab,
                             request: request.request,
                             result,

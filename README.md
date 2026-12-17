@@ -11,6 +11,11 @@ saved queries as tabs, and every tab shares one connection bar and one sidebar.
 - **Query Dashboards** (query tabs): parameterized saved queries with a typed
   parameter form, a read-only guard, and a fast sortable results grid that can
   export to CSV, JSON and Markdown. You can open as many as you like.
+- **Cascade Delete / Purge** (tool tab): delete rows *together with every row
+  that depends on them* through foreign keys. It previews the whole dependency
+  tree with row counts in a read-only transaction, lets you review and untick
+  rows, detach nullable foreign keys instead of deleting, back up the affected
+  rows, dry run, and then purge in one transaction.
 
 PostgreSQL can't reorder columns in place. The script creates a copy of the table
 with the new column order, copies the rows, swaps the tables, and then restores
@@ -21,8 +26,8 @@ everything that was attached to the old one.
 - **Tabs**: each tab shows its icon and a badge, `Tool` or `Query`. A spinner
   appears while the tab is working, and `•` marks unsaved changes. Close a tab
   with `×` or a middle-click; if it has unsaved edits, you are asked first. **+** opens a tool,
-  a saved query, or a new blank query. The Column Reorderer is a single tab, and
-  you can open any number of query tabs. The open tabs are restored at the next
+  a saved query, or a new blank query. The Column Reorderer is a single tab; you
+  can open any number of query tabs and Cascade Delete tabs. The open tabs are restored at the next
   start.
 - **Shared connection**: the connection bar, the Connections list and the table
   explorer serve every tab. When you connect, disconnect or switch databases,
@@ -32,7 +37,8 @@ everything that was attached to the old one.
   queries grouped by folder. Click a query to open it, or to focus it if it is
   already open. Right-click a query for *Open in new tab*, *Duplicate*,
   *Rename…* or *Delete…*. Right-click a table in the explorer for *Open in
-  Column Reorderer* or *New query from this table*.
+  Column Reorderer*, *New query from this table* or *Cascade delete / purge
+  rows…*.
 
 ## Features (Column Reorderer)
 
@@ -175,6 +181,66 @@ read_only = true                 # default true
 sql = """
 SELECT * FROM shop.orders WHERE total >= {{min_total:numeric=400}}"""
 ```
+
+## Cascade Delete / Purge
+
+Deleting a row that other tables reference usually fails (`RESTRICT` /
+`NO ACTION`) or silently removes far more than expected (`ON DELETE CASCADE`).
+This tool shows the full impact first and deletes in a safe, explicit order.
+
+1. **Select**: pick the root table (searchable, or right-click a table in the
+   explorer), type a `WHERE` condition and a row limit (default 1000), then
+   **Scan & Preview** (Ctrl+Enter). An empty `WHERE` is refused unless *Allow
+   unfiltered* is ticked. A `;` outside strings and comments, unbalanced
+   parentheses and unterminated strings are rejected.
+2. **Scan** (read only, always rolled back): the incoming foreign keys are read
+   recursively from `pg_catalog` (column mapping, `ON DELETE` rule,
+   nullability, deferrability, whether an index supports the lookup), with each
+   table's primary key (or a unique `NOT NULL` index, or `ctid` as a last resort)
+   and its triggers. The affected rows are collected into temporary staging
+   tables: one per table, deduplicated, `WITH RECURSIVE` for self-references,
+   a fixed-point loop for cycles between tables. The `WHERE` condition runs
+   only here, after the transaction has been switched to `READ ONLY`.
+3. **Review**:
+   - *Dependency tree* with row counts and badges (`ROOT`, `RESTRICT`,
+     `DB CASCADE`, `DB SET NULL`, `SELF-REF`, `CYCLE`, `SHARED`,
+     `UNINDEXED FK`, `TRIGGERS`); hover for the constraint and its columns.
+     For a nullable foreign key, choose *Delete rows* or *Set FK to NULL
+     (Detach)*.
+   - *Deletion order*: the numbered statements, with `UPDATE` and `DEFER` steps
+     marked.
+   - The data inspector pages through any table's affected rows (250 or 500 a
+     page) with the foreign-key columns highlighted. On the root table, untick
+     rows to keep them. It has filter, sort, click-to-copy, a row inspector and
+     CSV / JSON export.
+   - After changing choices or ticks, **Recalculate Impact** recounts.
+4. **Act**:
+   - The *Safety* panel lists blockers (a foreign-key cycle that can't be
+     broken), large deletions (threshold adjustable, default 1000 rows),
+     unindexed foreign keys, triggers, tables without a primary key, row-level
+     security, and a reminder that soft references (ids stored without a
+     constraint) are not detected.
+   - *Copy SQL* / *Save .sql*, a full backup of every affected row (one JSON
+     document, or one CSV file per table), and a *Dry Run* that executes the
+     exact script and rolls it back. The dry run reports, for every statement,
+     the previewed and the actual row count.
+   - **Execute Purge** asks you to confirm that you reviewed and backed up, and
+     to type the root table's name. Execute is disabled while there are
+     blockers, no rows are selected, or the counts are out of date. Once it has
+     run, the preview is stale and can't be executed again.
+
+The script is deterministic:
+- The reviewed root rows are pinned by key with literal `VALUES` into
+  `pg_temp._purge_0_<root>`, and the filter is not run again.
+- Dependent rows are staged again inside the transaction, so rows added since
+  the preview are included, and the dry run shows the new counts.
+- Then come `SET CONSTRAINTS … DEFERRED` (only for deferrable foreign keys in a
+  cycle), `UPDATE … SET NULL` for detaches, `ON DELETE SET NULL / SET DEFAULT`
+  rules and cycle breaks, and one `DELETE … USING` per table, leaf to root.
+- It is wrapped in `BEGIN` / `COMMIT`, and the staging tables are `ON COMMIT
+  DROP`.
+- The tool never uses `TRUNCATE … CASCADE` or `session_replication_role`, so
+  triggers and constraints stay in force.
 
 ## What the generated script does
 
@@ -357,8 +423,8 @@ against public CAs (webpki-roots). Custom CA files are not supported yet.
 cargo test     # unit tests: generator, quoting, template compiler, decoding, exports, ...
 
 # End-to-end against a real server (needs a superuser; creates and drops the
-# schemas rt / rt_deps, the role rt_reader and the table public.dashboard_rw_test,
-# so use a throwaway database):
+# schemas rt / rt_deps / purge_t, the role rt_reader and the table
+# public.dashboard_rw_test, so use a throwaway database):
 PG_REORDER_TEST_DSN="host=localhost port=5432 user=postgres dbname=postgres" \
   cargo test -- --test-threads=1
 ```
@@ -373,6 +439,25 @@ PG_REORDER_TEST_DSN="host=localhost port=5432 user=postgres dbname=postgres" \
 - The worker must run queries concurrently and cancel them.
 - Sessions closed by `idle_session_timeout` or `pg_terminate_backend` must be
   reopened, and a closed session must still disconnect when auto-reconnect is off.
+
+`tests/live_purge.rs` checks the cascade delete against a schema that contains:
+- a `RESTRICT` chain and a diamond (one table reached through two foreign
+  keys, one of them `ON DELETE CASCADE`);
+- a composite foreign key, a table without a primary key (`ON DELETE SET NULL`,
+  unindexed), a self-referencing tree, and a mixed-case name with a composite
+  primary key;
+- a two-table cycle and a `DELETE` trigger.
+
+The test checks that:
+- the scan finds the exact rows and counts, changes nothing, and refuses writes
+  hidden in the filter (`SELECT evil()` fails with a read-only error);
+- a filter containing `;` is rejected;
+- row pages, root-row selection and backups are correct;
+- dry-run counts match the preview and change nothing;
+- unticking rows and detaching a foreign key recalculate correctly;
+- the real purge leaves exactly the expected rows, and running it again affects
+  nothing;
+- a long scan can be cancelled.
 
 `tests/live_pg.rs` covers the migration generator:
 
@@ -393,6 +478,17 @@ view on a view, and a materialized view with an index. It then:
 - migrates a second time from freshly introspected metadata.
 
 ## Limitations
+
+Cascade Delete:
+
+- Only declared foreign keys are followed.
+- A dependency graph of more than 400 tables is refused; start from a table
+  further down.
+- A scan takes at most 100,000 root rows; purge larger sets in batches.
+- A cycle of `NOT NULL`, non-deferrable foreign keys between tables is a
+  blocker. Make one of them deferrable or nullable, or delete in two passes.
+
+Column Reorderer:
 
 - Partitioned tables, partitions, tables in an inheritance hierarchy, and typed
   tables are refused.
@@ -421,6 +517,9 @@ src/sql/generator.rs     migration script builder + unit tests
 src/sql/ident.rs         identifier / literal quoting
 src/sql/warnings.rs      safety analysis
 src/sql/alignment.rs     tuple padding estimate and optimizer
+src/sql/purge_generator.rs cascade-delete planner (staging, cycle breaks, delete order) and SQL
+src/model/purge.rs       foreign-key graph, purge plan, impact and dry-run types
+src/db/fk_graph.rs       FK graph introspection, read-only scan, row pages, backup, dry run / purge
 src/query/template.rs    {{placeholder}} compiler -> $1..$N, typed parameter values
 src/query/executor.rs    read-only transaction, typed binds, portal row limit
 src/query/decode.rs      generic binary decoding of any PostgreSQL type
@@ -429,11 +528,13 @@ src/ui/app.rs            WorkbenchApp shell: connection bar, sidebar, tab strip,
 src/ui/tabs/mod.rs       ToolTab trait, ToolKind registry, shared AppContext
 src/ui/tabs/column_reorder.rs  Column Reorderer tab
 src/ui/tabs/query_dashboard.rs Query Dashboard tab (editor, parameters, run bar, footer)
-src/ui/tabs/result_grid.rs     virtualized results table and row inspector
+src/ui/tabs/cascade_delete.rs  Cascade Delete / Purge tab
+src/ui/widgets/data_table.rs   virtualized results table and row inspector (shared)
 src/ui/toast.rs          toast notifications
 src/ui/reorder.rs        drag-and-drop column list
 src/ui/highlight.rs      SQL syntax highlighting
 src/ui/devtools.rs       debug-build-only screenshot automation
 tests/live_pg.rs         end-to-end migration tests against PostgreSQL
 tests/live_query.rs      end-to-end dashboard / decoding tests against PostgreSQL
+tests/live_purge.rs      end-to-end cascade delete tests against PostgreSQL
 ```

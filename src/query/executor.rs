@@ -16,8 +16,8 @@ use std::time::{Duration, Instant};
 
 use bytes::BytesMut;
 use futures_util::StreamExt;
-use tokio_postgres::Client;
 use tokio_postgres::types::{FromSql, IsNull, ToSql, Type, to_sql_checked};
+use tokio_postgres::{Client, GenericClient};
 
 use super::decode::{self, Cell, ColumnStyle};
 use super::template::{ParamType, ParamValue};
@@ -270,6 +270,49 @@ pub async fn execute(client: &mut Client, request: &QueryRequest) -> Result<Quer
         rows_affected,
         elapsed: started.elapsed(),
         read_only: request.read_only,
+    })
+}
+
+/// Run `sql` (no parameters) on `client` and decode every column like a
+/// dashboard result. `session` renders `timestamptz` in the session's zone.
+pub async fn query_decoded(
+    client: &impl GenericClient,
+    sql: &str,
+    session: &decode::Session,
+) -> Result<QueryOutput, tokio_postgres::Error> {
+    let started = Instant::now();
+    let statement = client.prepare(sql).await?;
+    let columns: Vec<ResultColumn> = statement
+        .columns()
+        .iter()
+        .map(|c| ResultColumn {
+            name: c.name().to_owned(),
+            type_name: c.type_().name().to_owned(),
+            style: decode::column_style(c.type_()),
+        })
+        .collect();
+    let types: Vec<Type> = statement
+        .columns()
+        .iter()
+        .map(|c| c.type_().clone())
+        .collect();
+    let rows = client.query(&statement, &[]).await?;
+    let mut out = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let mut cells = Vec::with_capacity(types.len());
+        for (i, ty) in types.iter().enumerate() {
+            let raw: RawCell<'_> = row.try_get(i)?;
+            cells.push(decode::decode_in(session, ty, raw.0));
+        }
+        out.push(cells);
+    }
+    Ok(QueryOutput {
+        columns,
+        rows_affected: Some(out.len() as u64),
+        rows: out,
+        truncated: false,
+        elapsed: started.elapsed(),
+        read_only: true,
     })
 }
 

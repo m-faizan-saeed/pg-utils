@@ -11,9 +11,9 @@
 //!    tab in `ToolKind::open`, which is what the sidebar launcher and the
 //!    tab strip's `+` menu use.
 
+pub mod cascade_delete;
 pub mod column_reorder;
 pub mod query_dashboard;
-pub mod result_grid;
 
 use std::any::Any;
 use std::path::PathBuf;
@@ -24,8 +24,10 @@ use tokio::sync::mpsc;
 
 use super::toast::Toasts;
 use crate::db::{DbEvent, DbHandle, ServerInfo};
+use crate::model::TableSummary;
 use crate::storage::queries::{QueryStore, QueryStoreChange};
 
+pub use cascade_delete::CascadeDeleteTab;
 pub use column_reorder::ColumnReorderTab;
 pub use query_dashboard::QueryDashboardTab;
 
@@ -59,20 +61,23 @@ impl TabBadge {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolKind {
     ColumnReorder,
+    CascadeDelete,
 }
 
 impl ToolKind {
-    pub const ALL: [ToolKind; 1] = [Self::ColumnReorder];
+    pub const ALL: [ToolKind; 2] = [Self::ColumnReorder, Self::CascadeDelete];
 
     pub fn title(self) -> &'static str {
         match self {
             Self::ColumnReorder => "Column Reorderer",
+            Self::CascadeDelete => "Cascade Delete / Purge",
         }
     }
 
     pub fn icon(self) -> &'static str {
         match self {
             Self::ColumnReorder => "☰",
+            Self::CascadeDelete => "🗑",
         }
     }
 
@@ -81,6 +86,10 @@ impl ToolKind {
             Self::ColumnReorder => {
                 "Reorder a table's columns with a safe, atomic migration script."
             }
+            Self::CascadeDelete => {
+                "Delete rows together with every row that depends on them through \
+                 foreign keys: preview, back up, dry run, then purge in one transaction."
+            }
         }
     }
 
@@ -88,12 +97,14 @@ impl ToolKind {
     pub fn single_instance(self) -> bool {
         match self {
             Self::ColumnReorder => true,
+            Self::CascadeDelete => false,
         }
     }
 
     pub fn open(self, id: TabId) -> Box<dyn ToolTab> {
         match self {
             Self::ColumnReorder => Box::new(ColumnReorderTab::new(id)),
+            Self::CascadeDelete => Box::new(CascadeDeleteTab::new(id)),
         }
     }
 }
@@ -110,6 +121,7 @@ pub enum ConnectionChange {
 
 /// Result of a background file save (native dialog + write).
 pub enum FileEvent {
+    /// A file, or a folder of files, was written.
     Saved(PathBuf),
     Failed(String),
 }
@@ -143,6 +155,8 @@ pub struct AppContext {
     pub queries: QueryStore,
     /// Column reorderer option, remembered between runs.
     pub verify_row_count: bool,
+    /// Tables of the connected database (sidebar list, table pickers).
+    pub tables: Vec<TableSummary>,
     pub requests: Vec<ShellRequest>,
     clipboard: Option<arboard::Clipboard>,
     file_tx: mpsc::UnboundedSender<FileEvent>,
@@ -165,6 +179,7 @@ impl AppContext {
             toasts: Toasts::default(),
             queries,
             verify_row_count: true,
+            tables: Vec::new(),
             requests: Vec::new(),
             clipboard: None,
             file_tx,
@@ -223,12 +238,50 @@ impl AppContext {
     }
 }
 
+impl AppContext {
+    /// Ask for a folder with the native dialog and write `files` (name,
+    /// contents) into it, off the UI thread. Existing files are replaced.
+    pub fn save_files_to_folder(
+        &self,
+        ctx: &egui::Context,
+        title: &'static str,
+        files: Vec<(String, String)>,
+    ) {
+        let tx = self.file_tx.clone();
+        let ctx = ctx.clone();
+        self.runtime.spawn(async move {
+            let Some(folder) = rfd::AsyncFileDialog::new()
+                .set_title(title)
+                .pick_folder()
+                .await
+            else {
+                return;
+            };
+            let folder = folder.path().to_path_buf();
+            let mut event = FileEvent::Saved(folder.clone());
+            for (name, contents) in files {
+                let path = folder.join(&name);
+                if let Err(e) = tokio::fs::write(&path, contents).await {
+                    event = FileEvent::Failed(format!("{}: {e}", path.display()));
+                    break;
+                }
+            }
+            let _ = tx.send(event);
+            ctx.request_repaint();
+        });
+    }
+}
+
 /// A tool hosted in the tabbed workspace.
 pub trait ToolTab: Any {
     fn id(&self) -> TabId;
     fn title(&self) -> String;
     fn icon(&self) -> &'static str;
     fn badge(&self) -> TabBadge;
+    /// The launcher entry this tab belongs to (`None` for query tabs).
+    fn tool_kind(&self) -> Option<ToolKind> {
+        None
+    }
     /// Longer text for the tab's hover tooltip.
     fn tooltip(&self) -> String {
         self.title()

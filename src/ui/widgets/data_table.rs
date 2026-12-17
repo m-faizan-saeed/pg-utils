@@ -1,5 +1,5 @@
-//! Query results: a virtualized, sortable, filterable table plus a row
-//! inspector.
+//! A virtualized, sortable, filterable table of decoded rows plus a row
+//! inspector, shared by the query dashboards and the cascade-delete tool.
 //!
 //! Only the visible rows are laid out each frame (`TableBody::rows`), so
 //! tens of thousands of rows scroll smoothly. Filtering and sorting work on
@@ -10,14 +10,14 @@ use std::cmp::Ordering;
 use egui::{Align, Layout, RichText, ScrollArea, Sense, TextEdit, Ui};
 use egui_extras::{Column, TableBuilder};
 
-use super::{AppContext, GREEN, RED, TabId};
 use crate::query::QueryOutput;
 use crate::query::decode::{Cell, ColumnStyle};
+use crate::ui::tabs::{AppContext, GREEN, RED, TabId};
 
 /// Longest text laid out in a cell; the inspector shows everything.
 const CELL_DISPLAY_CHARS: usize = 300;
 
-pub struct ResultGrid {
+pub struct DataTable {
     pub output: QueryOutput,
     /// Distinguishes runs so column widths reset when the columns change.
     run: u64,
@@ -30,9 +30,21 @@ pub struct ResultGrid {
     /// Row (index into `output.rows`) shown in the inspector.
     pub inspected: Option<usize>,
     initial_widths: Vec<f32>,
+    /// Columns drawn with a tinted background (e.g. foreign-key columns).
+    highlight: Vec<bool>,
+    /// Hover text for highlighted column headers.
+    highlight_hint: String,
+    /// One checkbox per row (index into `output.rows`) when `Some`.
+    pub checks: Option<Vec<bool>>,
+    /// Set when the user toggles a checkbox; the owner clears it.
+    pub checks_changed: bool,
+    /// Header of the checkbox column.
+    check_label: &'static str,
+    /// Added to the row numbers (rows of later pages).
+    pub row_offset: usize,
 }
 
-impl ResultGrid {
+impl DataTable {
     pub fn new(output: QueryOutput, run: u64) -> Self {
         let initial_widths = output
             .columns
@@ -62,9 +74,35 @@ impl ResultGrid {
             view_key: None,
             inspected: None,
             initial_widths,
+            highlight: Vec::new(),
+            highlight_hint: String::new(),
+            checks: None,
+            checks_changed: false,
+            check_label: "",
+            row_offset: 0,
         };
         grid.refresh_view();
         grid
+    }
+
+    /// Tint `columns` and explain them with `hint` on their headers.
+    pub fn with_highlight(mut self, columns: &[usize], hint: impl Into<String>) -> Self {
+        self.highlight = (0..self.output.columns.len())
+            .map(|i| columns.contains(&i))
+            .collect();
+        self.highlight_hint = hint.into();
+        self
+    }
+
+    /// Add a checkbox column headed `label`, one box per row.
+    pub fn with_checks(mut self, checks: Vec<bool>, label: &'static str) -> Self {
+        self.checks = Some(checks);
+        self.check_label = label;
+        self
+    }
+
+    fn highlighted(&self, column: usize) -> bool {
+        self.highlight.get(column).copied().unwrap_or(false)
     }
 
     /// Rows as displayed (filtered and sorted).
@@ -169,13 +207,21 @@ impl ResultGrid {
         let rows = &self.output.rows;
         let view = &self.view;
         let inspected = self.inspected;
+        let row_offset = self.row_offset;
         let mut header_clicked = None;
         let mut copy: Option<(usize, usize)> = None;
         let mut inspect: Option<usize> = None;
+        let mut toggled: Option<usize> = None;
+        let checks = self.checks.as_deref();
+        let highlight: Vec<bool> = (0..columns.len()).map(|i| self.highlighted(i)).collect();
+        let highlight_hint = &self.highlight_hint;
 
         let body_height = ui.text_style_height(&egui::TextStyle::Body).max(14.0) + 4.0;
-        let number_width = (format!("{}", rows.len()).len() as f32 * 8.0 + 16.0).max(36.0);
+        let number_width =
+            (format!("{}", rows.len() + row_offset).len() as f32 * 8.0 + 16.0).max(36.0);
         let weak = ui.visuals().weak_text_color();
+        let tint = ui.visuals().selection.bg_fill.gamma_multiply(0.22);
+        let tint_text = ui.visuals().selection.stroke.color;
 
         ScrollArea::horizontal()
             .id_salt(("grid-h", tab, self.run))
@@ -190,6 +236,9 @@ impl ResultGrid {
                     .auto_shrink([false, false])
                     .min_scrolled_height(0.0)
                     .column(Column::exact(number_width));
+                if checks.is_some() {
+                    builder = builder.column(Column::exact(34.0));
+                }
                 for &w in &self.initial_widths {
                     builder = builder.column(Column::initial(w).at_least(40.0).clip(true));
                 }
@@ -198,21 +247,26 @@ impl ResultGrid {
                         header.col(|ui| {
                             ui.label(RichText::new("#").weak());
                         });
+                        if checks.is_some() {
+                            header.col(|ui| {
+                                ui.label(RichText::new(self.check_label).small().strong());
+                            });
+                        }
                         for (i, c) in columns.iter().enumerate() {
                             let arrow = match self.sort {
                                 Some((col, true)) if col == i => " ⏶",
                                 Some((col, false)) if col == i => " ⏷",
                                 _ => "",
                             };
+                            let linked = highlight[i];
                             let (_, response) = header.col(|ui| {
+                                if linked {
+                                    ui.painter().rect_filled(ui.max_rect(), 0.0, tint);
+                                }
                                 ui.vertical(|ui| {
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(format!("{}{arrow}", c.name)).strong(),
-                                        )
-                                        .selectable(false)
-                                        .truncate(),
-                                    );
+                                    let name = RichText::new(format!("{}{arrow}", c.name)).strong();
+                                    let name = if linked { name.color(tint_text) } else { name };
+                                    ui.add(egui::Label::new(name).selectable(false).truncate());
                                     ui.add(
                                         egui::Label::new(
                                             RichText::new(&c.type_name).small().color(weak),
@@ -222,13 +276,15 @@ impl ResultGrid {
                                     );
                                 });
                             });
-                            if response
-                                .on_hover_text(format!(
-                                    "{} ({})\nClick to sort",
+                            let hover = if linked {
+                                format!(
+                                    "{} ({})\n{highlight_hint}\nClick to sort",
                                     c.name, c.type_name
-                                ))
-                                .clicked()
-                            {
+                                )
+                            } else {
+                                format!("{} ({})\nClick to sort", c.name, c.type_name)
+                            };
+                            if response.on_hover_text(hover).clicked() {
                                 header_clicked = Some(i);
                             }
                         }
@@ -241,16 +297,30 @@ impl ResultGrid {
                             row.col(|ui| {
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     ui.label(
-                                        RichText::new((index + 1).to_string())
+                                        RichText::new((index + 1 + row_offset).to_string())
                                             .monospace()
                                             .small()
                                             .color(weak),
                                     );
                                 });
                             });
+                            if let Some(checks) = checks {
+                                row.col(|ui| {
+                                    let mut on = checks.get(index).copied().unwrap_or(false);
+                                    if ui.checkbox(&mut on, "").changed() {
+                                        toggled = Some(index);
+                                    }
+                                });
+                            }
                             for (i, cell) in cells.iter().enumerate() {
                                 let style = columns.get(i).map_or(ColumnStyle::Text, |c| c.style);
-                                let (_, response) = row.col(|ui| cell_ui(ui, cell, style));
+                                let linked = highlight.get(i).copied().unwrap_or(false);
+                                let (_, response) = row.col(|ui| {
+                                    if linked {
+                                        ui.painter().rect_filled(ui.max_rect(), 0.0, tint);
+                                    }
+                                    cell_ui(ui, cell, style);
+                                });
                                 if response.double_clicked() {
                                     inspect = Some(index);
                                 } else if response.clicked() {
@@ -272,6 +342,12 @@ impl ResultGrid {
         }
         if let Some(row) = inspect {
             self.inspected = Some(row);
+        }
+        if let Some(row) = toggled
+            && let Some(c) = self.checks.as_mut().and_then(|c| c.get_mut(row))
+        {
+            *c = !*c;
+            self.checks_changed = true;
         }
         if let Some((row, col)) = copy {
             let cell = &self.output.rows[row][col];
@@ -304,7 +380,7 @@ impl ResultGrid {
         let mut go_to = None;
         let mut close = false;
         ui.horizontal(|ui| {
-            ui.heading(format!("Row {}", row + 1));
+            ui.heading(format!("Row {}", row + 1 + self.row_offset));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui
                     .button("✖")
@@ -483,12 +559,12 @@ mod tests {
     use crate::query::ResultColumn;
     use std::time::Duration;
 
-    fn grid() -> ResultGrid {
+    fn grid() -> DataTable {
         let cell = |t: Option<&str>, n: Option<f64>| Cell {
             text: t.map(str::to_owned),
             num: n,
         };
-        ResultGrid::new(
+        DataTable::new(
             QueryOutput {
                 columns: vec![
                     ResultColumn {

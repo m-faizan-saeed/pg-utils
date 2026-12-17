@@ -5,6 +5,7 @@ pub mod highlight;
 pub mod reorder;
 pub mod tabs;
 pub mod toast;
+pub mod widgets;
 
 pub use app::{StartupOptions, USAGE, WorkbenchApp};
 
@@ -42,7 +43,14 @@ mod glyph_tests {
             "tabs/query_dashboard.rs",
             include_str!("tabs/query_dashboard.rs"),
         ),
-        ("tabs/result_grid.rs", include_str!("tabs/result_grid.rs")),
+        (
+            "tabs/cascade_delete.rs",
+            include_str!("tabs/cascade_delete.rs"),
+        ),
+        (
+            "widgets/data_table.rs",
+            include_str!("widgets/data_table.rs"),
+        ),
     ];
 
     #[test]
