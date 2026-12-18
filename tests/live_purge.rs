@@ -16,6 +16,7 @@ use pg_column_reorder::model::purge::{
     Severity, UpdateReason,
 };
 use pg_column_reorder::sql::purge_generator as generator;
+use pg_column_reorder::sql::purge_restore::RestoreHeader;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio_postgres::{Client, NoTls};
 
@@ -88,6 +89,14 @@ CREATE TABLE purge_t.review (
 CREATE TABLE purge_t.review_note (
     id bigint PRIMARY KEY, review_id bigint NOT NULL REFERENCES purge_t.review);
 ALTER TABLE purge_t.review ADD FOREIGN KEY (best_note_id) REFERENCES purge_t.review_note;
+-- Awkward types for the restore script: identity, generated, bytea, floats,
+-- arrays, intervals, timestamps, json, quotes, backslashes, newlines.
+CREATE TABLE purge_t.typed (
+    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    application_id bigint NOT NULL REFERENCES purge_t.application,
+    b bytea, f float8, r real, n numeric, a text[], i interval, ts timestamp,
+    tz timestamptz, j json, note text,
+    shout text GENERATED ALWAYS AS (upper(note)) STORED);
 -- A trigger with a visible side effect.
 CREATE TABLE purge_t.deleted_documents (id bigint);
 CREATE FUNCTION purge_t.log_delete() RETURNS trigger LANGUAGE plpgsql AS
@@ -118,6 +127,12 @@ INSERT INTO purge_t."Mixed Case" SELECT t, g FROM generate_series(1, 10) g, gene
 INSERT INTO purge_t.review SELECT g, g, NULL FROM generate_series(1, 10) g;
 INSERT INTO purge_t.review_note SELECT 700 + g, g FROM generate_series(1, 10) g;
 UPDATE purge_t.review SET best_note_id = 700 + id;
+INSERT INTO purge_t.typed (application_id, b, f, r, n, a, i, ts, tz, j, note)
+SELECT g, '\x00ff5c27'::bytea, 0.1 + g / 3.0, 1.1, 1e-20 * g, ARRAY['a,b', 'q"x', NULL, 'it''s'],
+       interval '1 year 2 mons -3 days 04:05:06.789', '2001-02-03 04:05:06.7',
+       '2001-02-03 04:05:06.789+05:30', '{"k": [1, "\\"]}',
+       E'line 1\nline ''2'' \\ back ' || g || ' ünï €'
+FROM generate_series(1, 10) g;
 "#;
 
 async fn setup() -> Option<(Client, String)> {
@@ -248,6 +263,7 @@ async fn fingerprint(client: &Client) -> BTreeMap<String, i64> {
         "review",
         "review_note",
         "deleted_documents",
+        "typed",
     ] {
         let n: i64 = client
             .query_one(&format!("SELECT count(*) FROM purge_t.{t}"), &[])
@@ -265,6 +281,36 @@ async fn fingerprint(client: &Client) -> BTreeMap<String, i64> {
         .unwrap()
         .get(0);
     out.insert("audit_log nulls".into(), nulls);
+    out
+}
+
+/// Every table's rows as text, order independent.
+async fn contents(client: &Client) -> BTreeMap<String, String> {
+    let rows = client
+        .query(
+            "SELECT c.relname::text FROM pg_class c JOIN pg_namespace s ON s.oid = c.relnamespace \
+             WHERE s.nspname = 'purge_t' AND c.relkind = 'r' ORDER BY 1",
+            &[],
+        )
+        .await
+        .unwrap();
+    let mut out = BTreeMap::new();
+    for r in rows {
+        let table: String = r.get(0);
+        let digest: String = client
+            .query_one(
+                &format!(
+                    "SELECT coalesce(string_agg(t::text, E'\\n' ORDER BY t::text), '') \
+                     FROM purge_t.{} AS t",
+                    pg_column_reorder::sql::ident::quote_ident(&table)
+                ),
+                &[],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        out.insert(table, digest);
+    }
     out
 }
 
@@ -288,7 +334,7 @@ async fn purge_end_to_end() {
     );
     assert!(!scan.truncated);
     assert_eq!(g.nodes[0].name, "application");
-    assert_eq!(g.nodes.len(), 9, "{:#?}", g.nodes);
+    assert_eq!(g.nodes.len(), 10, "{:#?}", g.nodes);
 
     let audit = node(&g, "audit_log");
     assert_eq!(g.nodes[audit].key, RowKey::Ctid);
@@ -424,6 +470,7 @@ async fn purge_end_to_end() {
         .call(PurgeOp::Backup {
             selection: selection.clone(),
             format: BackupFormat::Json,
+            header: RestoreHeader::default(),
         })
         .await
         .unwrap()
@@ -477,6 +524,34 @@ async fn purge_end_to_end() {
     };
     assert!(pos(document) < pos(node(&g, "applicant")));
 
+    // ---- restore script ------------------------------------------------------------------
+    let restore = match w
+        .call(PurgeOp::Backup {
+            selection: chosen.clone(),
+            format: BackupFormat::Sql,
+            header: RestoreHeader::default(),
+        })
+        .await
+        .unwrap()
+    {
+        PurgeResponse::Backup(BackupData::Sql(sql)) => sql,
+        other => panic!("unexpected {other:?}"),
+    };
+    assert!(restore.contains("OVERRIDING SYSTEM VALUE"), "{restore}");
+    assert!(
+        !restore.contains("shout"),
+        "generated columns are not inserted"
+    );
+    assert!(
+        restore.contains("UPDATE purge_t.audit_log SET application_id = "),
+        "{restore}"
+    );
+    assert!(
+        restore.contains("UPDATE purge_t.document SET applicant_id = "),
+        "{restore}"
+    );
+    let before_purge = contents(&client).await;
+
     // ---- execute ------------------------------------------------------------------------
     let done = w.run(&chosen, true).await;
     assert!(done.error.is_none(), "{:?}", done.error);
@@ -513,6 +588,33 @@ async fn purge_end_to_end() {
         .unwrap()
         .get(0);
     assert_eq!(kept, 1, "the unchecked row is kept");
+
+    // ---- the restore script (captured before executing) puts everything back -----------
+    let after_purge = contents(&client).await;
+    assert_ne!(after_purge, before_purge);
+    client.batch_execute(&restore).await.unwrap_or_else(|e| {
+        panic!(
+            "restore failed: {}\n{restore}",
+            pg_column_reorder::db::format_pg_error(&e, None)
+        )
+    });
+    // Rows written by the purge's delete trigger are not undone.
+    let without_log = |mut m: BTreeMap<String, String>| {
+        m.remove("deleted_documents");
+        m
+    };
+    assert_eq!(
+        without_log(contents(&client).await),
+        without_log(before_purge),
+        "the restore brought back every row and foreign key"
+    );
+    // Purge again: the checks below expect the purged state.
+    let redo = w.run(&chosen, true).await;
+    assert!(redo.error.is_none(), "{:?}", redo.error);
+    assert_eq!(
+        without_log(contents(&client).await),
+        without_log(after_purge)
+    );
 
     // ---- running the same script again deletes nothing (and fails nothing) -------------
     let again = w.run(&chosen, false).await;

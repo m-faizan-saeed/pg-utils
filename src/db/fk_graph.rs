@@ -26,6 +26,7 @@ use crate::query::{QueryOutput, export};
 use crate::sql::purge_generator::{
     self as generator, PurgeScript, ScriptStatement, Seed, StatementKind,
 };
+use crate::sql::purge_restore::{self, RestoreColumn, RestoreHeader, RestoreTable};
 
 /// Refuse graphs larger than this (usually a sign of a hub table such as
 /// `users` with references from everywhere).
@@ -54,6 +55,9 @@ pub enum BackupFormat {
     Json,
     /// One CSV file per table.
     Csv,
+    /// A restore script: `INSERT`s in insert order, then the `UPDATE`s that
+    /// put detached foreign keys back.
+    Sql,
 }
 
 #[derive(Debug)]
@@ -84,6 +88,8 @@ pub enum PurgeOp {
     Backup {
         selection: Selection,
         format: BackupFormat,
+        /// For the restore script's header.
+        header: RestoreHeader,
     },
     /// Run the script: a dry run (`commit: false`, always rolled back) or
     /// the real purge.
@@ -129,6 +135,8 @@ pub enum BackupData {
     Json(String),
     /// (file name, contents)
     Csv(Vec<(String, String)>),
+    /// Restore script.
+    Sql(String),
 }
 
 #[derive(Debug)]
@@ -162,7 +170,16 @@ pub async fn run(client: &mut Client, op: &PurgeOp) -> Result<PurgeResponse, Str
         } => rows(client, selection, *node, *root_rows, *offset, *limit)
             .await
             .map(|r| PurgeResponse::Rows(Box::new(r))),
-        PurgeOp::Backup { selection, format } => backup(client, selection, *format)
+        PurgeOp::Backup {
+            selection,
+            format: BackupFormat::Sql,
+            header,
+        } => restore_script(client, selection, header)
+            .await
+            .map(|sql| PurgeResponse::Backup(BackupData::Sql(sql))),
+        PurgeOp::Backup {
+            selection, format, ..
+        } => backup(client, selection, *format)
             .await
             .map(PurgeResponse::Backup),
         PurgeOp::Run {
@@ -742,6 +759,7 @@ async fn backup(
             });
             BackupData::Json(serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())?)
         }
+        BackupFormat::Sql => unreachable!("handled by restore_script"),
         BackupFormat::Csv => BackupData::Csv(
             tables
                 .iter()
@@ -755,6 +773,77 @@ async fn backup(
                 .collect(),
         ),
     })
+}
+
+/// The restore script for the selection: every affected row captured as
+/// text in a read-only preview transaction, rendered as `INSERT`s and
+/// `UPDATE`s (see [`purge_restore`]).
+async fn restore_script(
+    client: &mut Client,
+    selection: &Selection,
+    header: &RestoreHeader,
+) -> Result<String, String> {
+    let graph = &selection.graph;
+    let plan = generator::plan(graph, &selection.overrides);
+    let statements = generator::staging_statements(graph, &plan, Seed::Keys(&selection.keys), None);
+    let (tx, _) = preview(client, &statements).await?;
+    execute_all(&tx, &filled(&statements)).await?;
+    tx.batch_execute(purge_restore::CAPTURE_SETTINGS)
+        .await
+        .map_err(pg)?;
+
+    let touched = |n: usize| {
+        plan.deleted[n]
+            || plan.steps.iter().any(|s| {
+                matches!(s, PurgeStep::Update { edge, reason } if graph.edges[*edge].child == n
+                    && *reason != UpdateReason::CycleBreak)
+            })
+    };
+    let mut tables = Vec::new();
+    for (n, node) in graph.nodes.iter().enumerate() {
+        if !touched(n) {
+            continue;
+        }
+        let sql = purge_restore::columns_sql(node.oid);
+        let columns: Vec<RestoreColumn> = tx
+            .query(&sql, &[])
+            .await
+            .map_err(|e| format_pg_error(&e, Some(&sql)))?
+            .iter()
+            .map(|r| RestoreColumn {
+                name: r.get(0),
+                identity_always: r.get::<_, String>(1) == "a",
+                generated: !r.get::<_, String>(2).is_empty(),
+            })
+            .collect();
+        let names: Vec<String> = columns.iter().map(|c| c.name.clone()).collect();
+        let sql = generator::restore_rows_sql(graph, &plan, n, &names);
+        let rows = tx
+            .query(&sql, &[])
+            .await
+            .map_err(|e| format_pg_error(&e, Some(&sql)))?;
+        let mut table = RestoreTable {
+            node: n,
+            columns,
+            ..Default::default()
+        };
+        for r in &rows {
+            let tag: String = r.get(0);
+            let values = (1..r.len())
+                .map(|i| r.get::<_, Option<String>>(i))
+                .collect();
+            table.push_row(&tag, values)?;
+        }
+        tables.push(table);
+    }
+    tx.rollback().await.map_err(pg)?;
+    Ok(purge_restore::render(
+        graph,
+        &plan,
+        selection.keys.len(),
+        &tables,
+        header,
+    ))
 }
 
 /// Execute the script statement by statement, recording each row count.

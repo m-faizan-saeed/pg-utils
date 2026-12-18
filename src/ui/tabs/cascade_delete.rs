@@ -47,6 +47,7 @@ use crate::sql::purge_generator::{
     self as generator, DEFAULT_LARGE_DELETE, DEFAULT_ROOT_LIMIT, MAX_ROOT_ROWS, PurgeScript,
     ScriptHeader,
 };
+use crate::sql::purge_restore::RestoreHeader;
 use crate::ui::highlight::highlight_sql;
 use crate::ui::tabs::column_reorder::fmt_duration;
 use crate::ui::widgets::DataTable;
@@ -669,9 +670,17 @@ impl CascadeDeleteTab {
         if !s.fresh() {
             return;
         }
+        let header = RestoreHeader {
+            database: database_label(app),
+            filter: s.filter.clone(),
+            captured: jiff::Zoned::now()
+                .strftime("%Y-%m-%d %H:%M:%S %Z")
+                .to_string(),
+        };
         let op = PurgeOp::Backup {
             selection: s.calc.selection.clone(),
             format,
+            header,
         };
         self.send(app, op, Job::Backup);
         app.toasts
@@ -691,11 +700,7 @@ impl CascadeDeleteTab {
         let keys = s.selected_keys();
         let script = generator::script(&s.graph, &s.plan, &keys);
         let header = ScriptHeader {
-            database: app
-                .server
-                .as_ref()
-                .map(|i| format!("{} on {} as {}", i.database, app.endpoint, i.user))
-                .unwrap_or_default(),
+            database: database_label(app),
             filter: s.filter.clone(),
             impact: fresh.then(|| s.calc.impact.clone()),
         };
@@ -1005,6 +1010,16 @@ impl CascadeDeleteTab {
                     file_name: format!("{stem}_purge_backup.json"),
                     filter_name: "JSON",
                     extensions: &["json"],
+                    contents: text,
+                },
+            ),
+            BackupData::Sql(text) => app.save_file(
+                ctx,
+                SaveFile {
+                    title: "Save purge restore script",
+                    file_name: format!("{stem}_purge_restore.sql"),
+                    filter_name: "SQL",
+                    extensions: &["sql"],
                     contents: text,
                 },
             ),
@@ -1618,6 +1633,20 @@ impl CascadeDeleteTab {
                             action = Some(DrawerAction::Backup(BackupFormat::Csv));
                             ui.close();
                         }
+                        ui.separator();
+                        if ui
+                            .button("Restore script (INSERT SQL)…")
+                            .on_hover_text(
+                                "A .sql script that undoes the purge: INSERTs every deleted row, \
+                                 parents before children (the reverse of the delete order), then \
+                                 UPDATEs detached rows back to their foreign-key values. One \
+                                 transaction.",
+                            )
+                            .clicked()
+                        {
+                            action = Some(DrawerAction::Backup(BackupFormat::Sql));
+                            ui.close();
+                        }
                     })
                     .response
                     .on_disabled_hover_text("Recalculate the impact first");
@@ -2185,6 +2214,14 @@ fn intro(ui: &mut Ui) {
             .weak(),
         );
     });
+}
+
+/// `database on host:port as user` for script headers.
+fn database_label(app: &AppContext) -> String {
+    app.server
+        .as_ref()
+        .map(|i| format!("{} on {} as {}", i.database, app.endpoint, i.user))
+        .unwrap_or_default()
 }
 
 /// A file-name-safe version of a name.

@@ -1640,6 +1640,73 @@ pub fn rows_sql(
     sql
 }
 
+/// Tag of a deleted row in [`restore_rows_sql`]; updated rows are tagged
+/// `u<edge>`.
+pub const RESTORE_DELETED_TAG: &str = "d";
+
+/// The affected rows of `node` for a restore script: a tag
+/// ([`RESTORE_DELETED_TAG`] for deleted rows, `u<edge>` for rows an
+/// `UPDATE` step changes), then every column in `columns` as text, ordered
+/// by key. Runs in a filled preview transaction.
+pub fn restore_rows_sql(
+    graph: &FkGraph,
+    plan: &PurgePlan,
+    node: usize,
+    columns: &[String],
+) -> String {
+    let live = graph.nodes[node].key.live_names();
+    let select = |alias: &str, tag: &str| {
+        let mut parts = vec![format!("{}::text AS purge_tag", quote_literal(tag))];
+        for (i, c) in cols(alias, columns).iter().enumerate() {
+            parts.push(format!("{c}::text AS c{i}"));
+        }
+        for (i, c) in cols(alias, &live).iter().enumerate() {
+            parts.push(format!("{c} AS s{i}"));
+        }
+        parts.join(", ")
+    };
+    let table = graph.nodes[node].qualified();
+    let mut branches = Vec::new();
+    if plan.deleted[node] {
+        branches.push(format!(
+            "SELECT {}\n    FROM {table} AS t\n    JOIN {} AS p ON {}",
+            select("t", RESTORE_DELETED_TAG),
+            staging_table(graph, node),
+            key_match(graph, node, "t", "p")
+        ));
+    }
+    for step in &plan.steps {
+        if let PurgeStep::Update { edge, reason } = *step
+            && graph.edges[edge].child == node
+            && reason != UpdateReason::CycleBreak
+        {
+            let p = update_parts(graph, plan, edge, reason);
+            branches.push(format!(
+                "SELECT {}\n    FROM {table} AS c\n    WHERE EXISTS (SELECT 1 FROM {} WHERE {})",
+                select("c", &format!("u{edge}")),
+                p.from,
+                p.condition
+            ));
+        }
+    }
+    if branches.is_empty() {
+        branches.push(format!(
+            "SELECT {}\n    FROM {table} AS t\n    WHERE false",
+            select("t", RESTORE_DELETED_TAG)
+        ));
+    }
+    let outputs: Vec<String> = std::iter::once("q.purge_tag".to_owned())
+        .chain((0..columns.len()).map(|i| format!("q.c{i}")))
+        .collect();
+    let order: Vec<String> = (0..live.len()).map(|i| format!("q.s{i}")).collect();
+    format!(
+        "SELECT {} FROM (\n    {}\n) AS q\nORDER BY {}",
+        outputs.join(", "),
+        branches.join("\n  UNION ALL\n    "),
+        order.join(", ")
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

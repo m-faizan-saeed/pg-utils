@@ -232,9 +232,35 @@ This tool shows the full impact first and deletes in a safe, explicit order.
      security, and a reminder that soft references (ids stored without a
      constraint) are not detected.
    - *Copy SQL* / *Save .sql*, a full backup of every affected row (one JSON
-     document, or one CSV file per table), and a *Dry Run* that executes the
-     exact script and rolls it back. The dry run reports, for every statement,
-     the previewed and the actual row count.
+     document, one CSV file per table, or a restore script, below), and a *Dry
+     Run* that executes the exact script and rolls it back. The dry run reports,
+     for every statement, the previewed and the actual row count.
+   - **Backup → Restore script (INSERT SQL)** saves a `.sql` file that undoes
+     the purge in one transaction. It captures the rows as they are now (read
+     only, like the preview). It `INSERT`s every row the purge deletes, parents
+     before children (the reverse of the delete order), 100 rows per statement.
+     Then it `UPDATE`s the rows the purge keeps but sets to `NULL` or `DEFAULT`
+     (detached, or `ON DELETE SET NULL / SET DEFAULT`) back to their original
+     foreign-key values. Details:
+     - Values are written as quoted literals of their text form, captured in
+       UTC with ISO dates, full float precision and hex `bytea`. PostgreSQL
+       converts them to each column's type, so arrays, JSON, intervals,
+       timestamps and binary data round-trip exactly.
+     - Generated columns are left out (computed again). Identity columns keep
+       their values (`OVERRIDING SYSTEM VALUE`).
+     - Foreign-key cycles are undone the way the purge broke them. The
+       cycle-break column is inserted as `NULL` and set once both tables are
+       back. Deferrable constraints are deferred (`SET CONSTRAINTS ALL
+       DEFERRED`).
+     - A self-referencing table is inserted in a single statement, because
+       PostgreSQL checks the foreign key at the end of the statement.
+     - Rows of tables without a key are found again by comparing every column
+       as text.
+     - INSERT/UPDATE triggers fire. Rows that the purge's own triggers wrote
+       (audit tables) are not removed. A row re-created meanwhile with the same
+       key makes the whole restore roll back. A commented-out `SET LOCAL
+       session_replication_role = replica` line skips triggers and foreign-key
+       checks (superuser only).
    - **Execute Purge** asks you to confirm that you reviewed and backed up, and
      to type the root table's name. Execute is disabled while there are
      blockers, no rows are selected, or the counts are out of date. Once it has
@@ -457,7 +483,10 @@ PG_REORDER_TEST_DSN="host=localhost port=5432 user=postgres dbname=postgres" \
 - a composite foreign key, a table without a primary key (`ON DELETE SET NULL`,
   unindexed), a self-referencing tree, and a mixed-case name with a composite
   primary key;
-- a two-table cycle and a `DELETE` trigger.
+- a two-table cycle and a `DELETE` trigger;
+- a table with an identity column, a generated column and awkward values
+  (`bytea`, floats, arrays, intervals, timestamps, JSON, quotes, backslashes,
+  newlines, non-ASCII text).
 
 The test checks that:
 - the scan finds the exact rows and counts, changes nothing, and refuses writes
@@ -468,6 +497,9 @@ The test checks that:
 - unticking rows and detaching a foreign key recalculate correctly;
 - the real purge leaves exactly the expected rows, and running it again affects
   nothing;
+- the restore script, captured before the purge and run after it, brings back
+  every table's contents exactly (all rows and foreign keys; only the rows the
+  delete trigger logged stay);
 - a long scan can be cancelled.
 
 `tests/live_pg.rs` covers the migration generator:
@@ -529,6 +561,7 @@ src/sql/ident.rs         identifier / literal quoting
 src/sql/warnings.rs      safety analysis
 src/sql/alignment.rs     tuple padding estimate and optimizer
 src/sql/purge_generator.rs cascade-delete planner (staging, cycle breaks, delete order) and SQL
+src/sql/purge_restore.rs  restore script for a purge (INSERTs in insert order, FK UPDATEs)
 src/model/purge.rs       foreign-key graph, purge plan, impact and dry-run types
 src/db/fk_graph.rs       FK graph introspection, read-only scan, row pages, backup, dry run / purge
 src/query/template.rs    {{placeholder}} compiler -> $1..$N, typed parameter values
