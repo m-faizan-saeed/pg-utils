@@ -2020,7 +2020,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "pg-column-reorder"
+name = "pg-workbench"
 version = "0.1.0"
 dependencies = [
  "arboard",

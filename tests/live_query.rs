@@ -6,9 +6,9 @@
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
-use pg_column_reorder::db::{self, ConnectionParams, DbCommand, DbEvent, ScriptKind, SslMode};
-use pg_column_reorder::query::executor::execute;
-use pg_column_reorder::query::{QueryOutput, QueryRequest, compile};
+use pg_workbench::db::{self, ConnectionParams, DbCommand, DbEvent, ScriptKind, SslMode};
+use pg_workbench::query::executor::execute;
+use pg_workbench::query::{QueryOutput, QueryRequest, compile};
 use tokio_postgres::{Client, NoTls};
 
 fn dsn() -> Option<String> {

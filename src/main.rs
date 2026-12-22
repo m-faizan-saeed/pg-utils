@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use pg_column_reorder::ui::{StartupOptions, USAGE, WorkbenchApp};
+use pg_workbench::ui::{StartupOptions, USAGE, WorkbenchApp};
 
 fn main() -> eframe::Result<()> {
     let startup = match StartupOptions::parse(std::env::args().skip(1), |k| std::env::var(k).ok()) {
@@ -32,12 +32,12 @@ fn main() -> eframe::Result<()> {
             .with_title("PG Workbench")
             .with_inner_size([1500.0, 900.0])
             .with_min_inner_size([1000.0, 600.0])
-            .with_app_id("pg-column-reorder"),
+            .with_app_id("pg-workbench"),
         ..Default::default()
     };
 
     let result = eframe::run_native(
-        "pg-column-reorder",
+        "pg-workbench",
         options,
         Box::new(move |cc| Ok(Box::new(WorkbenchApp::new(cc, handle, startup)))),
     );

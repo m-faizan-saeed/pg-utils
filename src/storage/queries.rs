@@ -27,7 +27,7 @@ pub const FILE_NAME: &str = "queries.toml";
 pub const PATH_ENV: &str = "PG_REORDER_QUERIES";
 
 const HEADER: &str = "\
-# pg-column-reorder saved queries.
+# pg-workbench saved queries.
 # Edit freely; the app rewrites this file when queries are saved or deleted.
 # Placeholders: {{name}}, {{name:type}}, {{name:type=default}}, {{name:type=default|Label}}
 # Types: text, int, numeric, float, bool, date, uuid.
@@ -120,7 +120,7 @@ pub struct QueryStore {
 }
 
 impl QueryStore {
-    /// `$PG_REORDER_QUERIES`, else `<config dir>/pg-column-reorder/queries.toml`.
+    /// `$PG_REORDER_QUERIES`, else `<config dir>/pg-workbench/queries.toml`.
     pub fn default_path() -> Option<PathBuf> {
         super::config_file_path(PATH_ENV, FILE_NAME, |k| std::env::var_os(k))
     }
@@ -361,7 +361,7 @@ mod tests {
             })
         );
         let text = std::fs::read_to_string(s.path()).unwrap();
-        assert!(text.starts_with("# pg-column-reorder saved queries."));
+        assert!(text.starts_with("# pg-workbench saved queries."));
         assert!(text.contains("[[query]]"));
         let (reloaded, w) = QueryStore::load(s.path().to_path_buf());
         assert!(w.is_empty());

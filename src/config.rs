@@ -32,7 +32,7 @@ pub use crate::storage::APP_DIR;
 pub const PATH_ENV: &str = "PG_REORDER_CONNECTIONS";
 
 const HEADER: &str = "\
-# pg-column-reorder saved connections.
+# pg-workbench saved connections.
 # Edit freely; the app rewrites this file when connections are saved or deleted.
 # ssl_mode: disable | prefer | require | verify-full
 # Passwords are only stored when \"Save password\" is ticked, in plain text.
@@ -396,7 +396,7 @@ mod tests {
         );
 
         let text = std::fs::read_to_string(s.path()).unwrap();
-        assert!(text.starts_with("# pg-column-reorder saved connections."));
+        assert!(text.starts_with("# pg-workbench saved connections."));
         assert!(text.contains("[[connection]]"));
         assert!(text.contains("ssl_mode = \"verify-full\""));
         assert_eq!(
@@ -583,7 +583,7 @@ mod tests {
             assert_eq!(
                 ConnectionStore::default_path_from(env(&[("HOME", "/home/u")])),
                 Some(PathBuf::from(
-                    "/home/u/.config/pg-column-reorder/connections.toml"
+                    "/home/u/.config/pg-workbench/connections.toml"
                 ))
             );
             assert_eq!(
@@ -591,7 +591,7 @@ mod tests {
                     ("XDG_CONFIG_HOME", "/cfg"),
                     ("HOME", "/home/u")
                 ])),
-                Some(PathBuf::from("/cfg/pg-column-reorder/connections.toml"))
+                Some(PathBuf::from("/cfg/pg-workbench/connections.toml"))
             );
         }
     }

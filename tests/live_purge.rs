@@ -7,16 +7,16 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use pg_column_reorder::db::fk_graph::{
+use pg_workbench::db::fk_graph::{
     BackupData, BackupFormat, PurgeOp, PurgeRequest, PurgeResponse, ScanResult, Selection,
 };
-use pg_column_reorder::db::{self, ConnectionParams, DbCommand, DbEvent, DbHandle, SslMode};
-use pg_column_reorder::model::purge::{
+use pg_workbench::db::{self, ConnectionParams, DbCommand, DbEvent, DbHandle, SslMode};
+use pg_workbench::model::purge::{
     DryRunResult, EdgeOverride, FkAction, FkGraph, Impact, Overrides, PurgeStep, RootKey, RowKey,
     Severity, UpdateReason,
 };
-use pg_column_reorder::sql::purge_generator as generator;
-use pg_column_reorder::sql::purge_restore::RestoreHeader;
+use pg_workbench::sql::purge_generator as generator;
+use pg_workbench::sql::purge_restore::RestoreHeader;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio_postgres::{Client, NoTls};
 
@@ -302,7 +302,7 @@ async fn contents(client: &Client) -> BTreeMap<String, String> {
                 &format!(
                     "SELECT coalesce(string_agg(t::text, E'\\n' ORDER BY t::text), '') \
                      FROM purge_t.{} AS t",
-                    pg_column_reorder::sql::ident::quote_ident(&table)
+                    pg_workbench::sql::ident::quote_ident(&table)
                 ),
                 &[],
             )
@@ -595,7 +595,7 @@ async fn purge_end_to_end() {
     client.batch_execute(&restore).await.unwrap_or_else(|e| {
         panic!(
             "restore failed: {}\n{restore}",
-            pg_column_reorder::db::format_pg_error(&e, None)
+            pg_workbench::db::format_pg_error(&e, None)
         )
     });
     // Rows written by the purge's delete trigger are not undone.

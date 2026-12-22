@@ -12,9 +12,9 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 /// Directory name under the platform config directory.
-pub const APP_DIR: &str = "pg-column-reorder";
+pub const APP_DIR: &str = "pg-workbench";
 
-/// `$<env_var>` if set, else `<config dir>/pg-column-reorder/<file_name>`.
+/// `$<env_var>` if set, else `<config dir>/pg-workbench/<file_name>`.
 ///
 /// The config directory is `$XDG_CONFIG_HOME` or `~/.config` on Linux and
 /// other Unixes, `~/Library/Application Support` on macOS and `%APPDATA%` on
@@ -124,12 +124,12 @@ mod tests {
         };
         assert_eq!(
             config_file_path("UNSET", "q.toml", xdg),
-            Some(PathBuf::from("/cfg/pg-column-reorder/q.toml"))
+            Some(PathBuf::from("/cfg/pg-workbench/q.toml"))
         );
         let home = |k: &str| (k == "HOME").then(|| OsString::from("/home/u"));
         assert_eq!(
             config_file_path("UNSET", "q.toml", home),
-            Some(PathBuf::from("/home/u/.config/pg-column-reorder/q.toml"))
+            Some(PathBuf::from("/home/u/.config/pg-workbench/q.toml"))
         );
     }
 

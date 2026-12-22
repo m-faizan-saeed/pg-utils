@@ -1,4 +1,4 @@
-# pg-column-reorder: PG Workbench
+# pg-workbench: PG Workbench
 
 A desktop PostgreSQL workbench written in Rust with egui. It opens tools and
 saved queries as tabs, and every tab shares one connection bar and one sidebar.
@@ -316,7 +316,7 @@ uses `lto = true`, `codegen-units = 1` and `strip = true`.
 
 ```bash
 cargo build --release
-ldd target/release/pg-column-reorder
+ldd target/release/pg-workbench
 #   libc.so.6, libm.so.6, libgcc_s.so.1   <- the only linked libraries
 ```
 
@@ -337,7 +337,7 @@ rustup target add x86_64-unknown-linux-musl
 # `ring` compiles a little C/asm; clang works if musl-gcc isn't installed:
 CC_x86_64_unknown_linux_musl=clang \
   cargo build --release --target x86_64-unknown-linux-musl
-file target/x86_64-unknown-linux-musl/release/pg-column-reorder   # static-pie linked
+file target/x86_64-unknown-linux-musl/release/pg-workbench   # static-pie linked
 ```
 
 This produces a fully static executable, but **it cannot open a window**. A static
@@ -358,7 +358,7 @@ On Windows (Visual Studio Build Tools installed):
 ```powershell
 rustup target add x86_64-pc-windows-msvc
 cargo build --release --target x86_64-pc-windows-msvc
-dumpbin /dependents target\x86_64-pc-windows-msvc\release\pg-column-reorder.exe
+dumpbin /dependents target\x86_64-pc-windows-msvc\release\pg-workbench.exe
 #   only system DLLs (KERNEL32, USER32, GDI32, OPENGL32, ...); no VCRUNTIME140.dll
 ```
 
@@ -374,13 +374,13 @@ cargo xwin build --release --target x86_64-pc-windows-msvc
 ## Usage
 
 ```bash
-pg-column-reorder                                  # pick a saved connection or fill in the bar
-pg-column-reorder --connection "Staging"           # connect with a saved connection
-pg-column-reorder --connection "Staging" --table sales.orders
-PGHOST=db PGUSER=me pg-column-reorder --connect    # libpq environment variables
-pg-column-reorder --connections ./team-connections.toml
-pg-column-reorder --connection "Staging" --query "Big orders"   # open a dashboard
-pg-column-reorder --queries ./team-queries.toml
+pg-workbench                                  # pick a saved connection or fill in the bar
+pg-workbench --connection "Staging"           # connect with a saved connection
+pg-workbench --connection "Staging" --table sales.orders
+PGHOST=db PGUSER=me pg-workbench --connect    # libpq environment variables
+pg-workbench --connections ./team-connections.toml
+pg-workbench --connection "Staging" --query "Big orders"   # open a dashboard
+pg-workbench --queries ./team-queries.toml
 ```
 
 ### Saved connections
@@ -394,9 +394,9 @@ The connections are stored in a TOML file:
 
 | Platform | Default location |
 |---|---|
-| Linux | `$XDG_CONFIG_HOME/pg-column-reorder/connections.toml` (usually `~/.config/…`) |
-| macOS | `~/Library/Application Support/pg-column-reorder/connections.toml` |
-| Windows | `%APPDATA%\pg-column-reorder\connections.toml` |
+| Linux | `$XDG_CONFIG_HOME/pg-workbench/connections.toml` (usually `~/.config/…`) |
+| macOS | `~/Library/Application Support/pg-workbench/connections.toml` |
+| Windows | `%APPDATA%\pg-workbench\connections.toml` |
 
 You can override the location with `--connections FILE` or `PG_REORDER_CONNECTIONS`.
 The file is plain TOML that you can edit by hand or share with your team:

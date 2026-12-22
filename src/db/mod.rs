@@ -837,7 +837,7 @@ async fn open_session(
         .port(p.port)
         .dbname(&p.database)
         .user(&p.user)
-        .application_name("pg-column-reorder")
+        .application_name("pg-workbench")
         .connect_timeout(Duration::from_secs(15))
         .keepalives(true);
     if !p.password.is_empty() {

@@ -123,17 +123,17 @@ const BUSY_TAB: &str =
     "A migration or purge is running in this tab; it can close once that finishes.";
 
 pub const USAGE: &str = "\
-Usage: pg-column-reorder [OPTIONS]
+Usage: pg-workbench [OPTIONS]
 
   --connection NAME      connect with the saved connection NAME
   --connect              connect on startup with the last used / environment settings
   --table SCHEMA.TABLE   open this table once connected (implies --connect;
                          a name without a schema means public)
   --connections FILE     saved connections file (default: $PG_REORDER_CONNECTIONS,
-                         else <config dir>/pg-column-reorder/connections.toml)
+                         else <config dir>/pg-workbench/connections.toml)
   --query NAME           open the saved query NAME in a dashboard tab
   --queries FILE         saved queries file (default: $PG_REORDER_QUERIES,
-                         else <config dir>/pg-column-reorder/queries.toml)
+                         else <config dir>/pg-workbench/queries.toml)
   -h, --help             show this help
 
 Connection fields are prefilled from the standard libpq environment variables
@@ -2077,7 +2077,7 @@ impl eframe::App for WorkbenchApp {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.label(
                             RichText::new(concat!(
-                                "pg-column-reorder v",
+                                "pg-workbench v",
                                 env!("CARGO_PKG_VERSION")
                             ))
                             .small()

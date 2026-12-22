@@ -12,9 +12,9 @@
 
 use std::time::Duration;
 
-use pg_column_reorder::db::{self, ConnectionParams, DbCommand, DbEvent, ScriptKind, SslMode};
-use pg_column_reorder::sql::warnings::{Severity, analyze};
-use pg_column_reorder::sql::{Finish, GenerateOptions, generate_migration};
+use pg_workbench::db::{self, ConnectionParams, DbCommand, DbEvent, ScriptKind, SslMode};
+use pg_workbench::sql::warnings::{Severity, analyze};
+use pg_workbench::sql::{Finish, GenerateOptions, generate_migration};
 use tokio_postgres::{Client, NoTls};
 
 async fn connect() -> Option<Client> {
