@@ -13,6 +13,7 @@
 
 pub mod cascade_delete;
 pub mod column_reorder;
+pub mod key_remap;
 pub mod query_dashboard;
 
 use std::any::Any;
@@ -25,10 +26,12 @@ use tokio::sync::mpsc;
 use super::toast::Toasts;
 use crate::db::{DbEvent, DbHandle, ServerInfo};
 use crate::model::TableSummary;
+use crate::model::purge::{SafetyWarning, Severity};
 use crate::storage::queries::{QueryStore, QueryStoreChange};
 
 pub use cascade_delete::CascadeDeleteTab;
 pub use column_reorder::ColumnReorderTab;
+pub use key_remap::KeyRemapTab;
 pub use query_dashboard::QueryDashboardTab;
 
 pub type TabId = u64;
@@ -62,15 +65,17 @@ impl TabBadge {
 pub enum ToolKind {
     ColumnReorder,
     CascadeDelete,
+    KeyRemap,
 }
 
 impl ToolKind {
-    pub const ALL: [ToolKind; 2] = [Self::ColumnReorder, Self::CascadeDelete];
+    pub const ALL: [ToolKind; 3] = [Self::ColumnReorder, Self::CascadeDelete, Self::KeyRemap];
 
     pub fn title(self) -> &'static str {
         match self {
             Self::ColumnReorder => "Column Reorderer",
             Self::CascadeDelete => "Cascade Delete / Purge",
+            Self::KeyRemap => "Key / Value Remapper",
         }
     }
 
@@ -78,6 +83,7 @@ impl ToolKind {
         match self {
             Self::ColumnReorder => "☰",
             Self::CascadeDelete => "🗑",
+            Self::KeyRemap => "🔑",
         }
     }
 
@@ -90,6 +96,10 @@ impl ToolKind {
                 "Delete rows together with every row that depends on them through \
                  foreign keys: preview, back up, dry run, then purge in one transaction."
             }
+            Self::KeyRemap => {
+                "Change primary-key or UNIQUE values (renumber ids, rename codes) and update \
+                 every referencing row in one collision-safe transaction."
+            }
         }
     }
 
@@ -97,7 +107,7 @@ impl ToolKind {
     pub fn single_instance(self) -> bool {
         match self {
             Self::ColumnReorder => true,
-            Self::CascadeDelete => false,
+            Self::CascadeDelete | Self::KeyRemap => false,
         }
     }
 
@@ -105,6 +115,7 @@ impl ToolKind {
         match self {
             Self::ColumnReorder => Box::new(ColumnReorderTab::new(id)),
             Self::CascadeDelete => Box::new(CascadeDeleteTab::new(id)),
+            Self::KeyRemap => Box::new(KeyRemapTab::new(id)),
         }
     }
 }
@@ -342,6 +353,32 @@ pub fn downcast<T: ToolTab>(tab: &mut Box<dyn ToolTab>) -> Option<&mut T> {
 pub const RED: Color32 = Color32::from_rgb(0xe0, 0x50, 0x50);
 pub const GREEN: Color32 = Color32::from_rgb(0x40, 0xb0, 0x60);
 pub const AMBER: Color32 = Color32::from_rgb(0xe0, 0xa0, 0x20);
+pub const BLUE: Color32 = Color32::from_rgb(0x4a, 0x90, 0xe2);
+
+pub fn severity_color(severity: Severity) -> Color32 {
+    match severity {
+        Severity::Info => BLUE,
+        Severity::Warning => AMBER,
+        Severity::Blocker => RED,
+    }
+}
+
+/// One safety warning: severity chip, title, detail.
+pub fn warning_row(ui: &mut Ui, w: &SafetyWarning) {
+    let color = severity_color(w.severity);
+    Frame::new()
+        .stroke(Stroke::new(1.0, color.gamma_multiply(0.5)))
+        .corner_radius(CornerRadius::same(4))
+        .inner_margin(Margin::symmetric(8, 4))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                chip(ui, w.severity.label(), color);
+                ui.label(RichText::new(&w.title).strong());
+            });
+            ui.add(egui::Label::new(RichText::new(&w.detail).small()).wrap());
+        });
+}
 
 /// A red box with a title and selectable, monospace details.
 pub fn error_frame(ui: &mut Ui, title: &str, detail: &str) {

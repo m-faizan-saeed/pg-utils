@@ -47,9 +47,14 @@ mod glyph_tests {
             "tabs/cascade_delete.rs",
             include_str!("tabs/cascade_delete.rs"),
         ),
+        ("tabs/key_remap.rs", include_str!("tabs/key_remap.rs")),
         (
             "widgets/data_table.rs",
             include_str!("widgets/data_table.rs"),
+        ),
+        (
+            "widgets/script_view.rs",
+            include_str!("widgets/script_view.rs"),
         ),
     ];
 

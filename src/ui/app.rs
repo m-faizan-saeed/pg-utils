@@ -18,7 +18,8 @@ use tokio::sync::mpsc;
 
 use super::tabs::{
     AMBER, AppContext, CascadeDeleteTab, ColumnReorderTab, ConnectionChange, FileEvent,
-    QueryDashboardTab, RED, ShellRequest, TabBadge, TabId, ToolKind, ToolTab, chip, downcast,
+    KeyRemapTab, QueryDashboardTab, RED, ShellRequest, TabBadge, TabId, ToolKind, ToolTab, chip,
+    downcast,
 };
 use crate::config::{ConnectionStore, SaveOutcome, SavedConnection};
 use crate::db::{self, ConnectionParams, DbCommand, DbEvent, ServerInfo, SslMode};
@@ -685,6 +686,19 @@ impl WorkbenchApp {
         let id = self.open_tool(ToolKind::CascadeDelete);
         if let Some(t) = self.tab_mut(id).and_then(downcast::<CascadeDeleteTab>) {
             t.preselect(table);
+        }
+    }
+
+    /// Open a new key-remap tab on `table`.
+    fn open_key_remap(&mut self, table: TableSummary) {
+        let id = self.open_tool(ToolKind::KeyRemap);
+        let Self { tabs, app, .. } = self;
+        if let Some(t) = tabs
+            .iter_mut()
+            .find(|t| t.id() == id)
+            .and_then(downcast::<KeyRemapTab>)
+        {
+            t.preselect(table, app);
         }
     }
 
@@ -1445,6 +1459,7 @@ impl WorkbenchApp {
         let mut open = None;
         let mut query_for = None;
         let mut purge_for = None;
+        let mut remap_for = None;
         ScrollArea::vertical()
             .id_salt("tables")
             .auto_shrink([false; 2])
@@ -1510,6 +1525,19 @@ impl WorkbenchApp {
                                     {
                                         purge_for = Some(t.clone());
                                     }
+                                    if ui
+                                        .button(format!(
+                                            "{} Open in Key Remapper",
+                                            ToolKind::KeyRemap.icon()
+                                        ))
+                                        .on_hover_text(
+                                            "Change this table's key values and update every \
+                                             referencing row",
+                                        )
+                                        .clicked()
+                                    {
+                                        remap_for = Some(t.clone());
+                                    }
                                 });
                             }
                         });
@@ -1548,6 +1576,9 @@ impl WorkbenchApp {
         }
         if let Some(t) = purge_for {
             self.open_cascade_delete(t);
+        }
+        if let Some(t) = remap_for {
+            self.open_key_remap(t);
         }
     }
 
@@ -1905,6 +1936,7 @@ impl WorkbenchApp {
     ///
     /// Actions: `light`, `dark`, `askdelete`, `query=NAME`, `newquery`,
     /// `tab=N` (activate the N-th tab), `table=SCHEMA.NAME`, `purge=SCHEMA.NAME`,
+    /// `remap=SCHEMA.NAME`,
     /// `click=X:Y` / `rclick=X:Y` / `mclick=X:Y` (synthetic mouse clicks, in
     /// screenshot pixels), `ctrlw`, `wait=MS`; anything else is
     /// passed to the active tab (`optimize`, `reverse`, `dryrun`, `confirm`,
@@ -1980,6 +2012,14 @@ impl WorkbenchApp {
                         });
                     }
                 }
+                Some(("remap", t)) => {
+                    if let Some((schema, name)) = t.split_once('.') {
+                        self.open_key_remap(TableSummary {
+                            schema: schema.into(),
+                            name: name.into(),
+                        });
+                    }
+                }
                 _ => match action.as_str() {
                     "light" | "dark" => {
                         let theme = if action == "light" {
@@ -2006,6 +2046,8 @@ impl WorkbenchApp {
                             } else if let Some(t) = downcast::<QueryDashboardTab>(tab) {
                                 t.dev_action(other, app);
                             } else if let Some(t) = downcast::<CascadeDeleteTab>(tab) {
+                                t.dev_action(other, app);
+                            } else if let Some(t) = downcast::<KeyRemapTab>(tab) {
                                 t.dev_action(other, app);
                             }
                         }
@@ -2076,12 +2118,9 @@ impl eframe::App for WorkbenchApp {
                     ui.label(RichText::new(&self.app.status).small());
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.label(
-                            RichText::new(concat!(
-                                "pg-workbench v",
-                                env!("CARGO_PKG_VERSION")
-                            ))
-                            .small()
-                            .weak(),
+                            RichText::new(concat!("pg-workbench v", env!("CARGO_PKG_VERSION")))
+                                .small()
+                                .weak(),
                         );
                         ui.separator();
                         self.theme_selector(ui);

@@ -16,6 +16,11 @@ saved queries as tabs, and every tab shares one connection bar and one sidebar.
   tree with row counts in a read-only transaction, lets you review and untick
   rows, detach nullable foreign keys instead of deleting, back up the affected
   rows, dry run, and then purge in one transaction.
+- **Key / Value Remapper** (tool tab): change the values of a primary key or
+  single-column UNIQUE key that foreign keys point at (renumber ids, swap two
+  keys, rename codes). Every referencing column is updated in the same
+  transaction, collision-free, the foreign keys are restored from their exact
+  definitions, and the owned sequence is resynced.
 
 PostgreSQL can't reorder columns in place. The script creates a copy of the table
 with the new column order, copies the rows, swaps the tables, and then restores
@@ -27,10 +32,10 @@ everything that was attached to the old one.
   appears while the tab is working, and `•` marks unsaved changes. Close a tab
   with `×`, a middle-click or Ctrl+W; right-click a tab for *Close*, *Close
   others*, *Close tabs to the right* and *Close all*. Tabs with unsaved edits
-  ask first, one at a time. A tab running a migration or a purge stays open until
+  ask first, one at a time. A tab running a migration, a purge or a remap stays open until
   that finishes. **+** opens a tool,
   a saved query, or a new blank query. The Column Reorderer is a single tab; you
-  can open any number of query tabs and Cascade Delete tabs. The open tabs are restored at the next
+  can open any number of query tabs, Cascade Delete tabs and Key Remapper tabs. The open tabs are restored at the next
   start.
 - **Shared connection**: the connection bar, the Connections list and the table
   explorer serve every tab. When you connect, disconnect or switch databases,
@@ -38,17 +43,17 @@ everything that was attached to the old one.
   dashboard query doesn't block the reorderer, and the reverse holds too.
 - **Table explorer** (sidebar): clicking a table sends it to the active tab
   when that tab works on one table: the Column Reorderer loads it, and a Cascade
-  Delete tab makes it the root table. The line above the list names the tab
+  Delete tab makes it the root table, and a Key Remapper tab loads its key. The line above the list names the tab
   that receives the click, and the tab's current table is highlighted. When
   the active tab is a query (or no tab is open), a click opens the table in the
-  Column Reorderer. While a migration, scan or purge is running, the tab's table
+  Column Reorderer. While a migration, scan, purge or remap is running, the tab's table
   is locked and the click is refused.
 - **Tools & Saved Queries** (sidebar): launches the tools and lists the saved
   queries grouped by folder. Click a query to open it, or to focus it if it is
   already open. Right-click a query for *Open in new tab*, *Duplicate*,
   *Rename…* or *Delete…*. Right-click a table in the explorer for *Open in
-  Column Reorderer*, *New query from this table* or *Cascade delete / purge
-  rows…*.
+  Column Reorderer*, *New query from this table*, *Cascade delete / purge
+  rows…* or *Open in Key Remapper*.
 
 ## Features (Column Reorderer)
 
@@ -279,6 +284,72 @@ The script is deterministic:
 - The tool never uses `TRUNCATE … CASCADE` or `session_replication_role`, so
   triggers and constraints stay in force.
 
+## Key / Value Remapper
+
+Changing a primary key that other tables reference usually means dropping
+constraints by hand, updating every child in the right order and hoping no
+two new values collide halfway. This tool does it in one checked transaction.
+
+1. **Select**: click a table in the sidebar while the tab is active (or
+   right-click a table and choose *Open in Key Remapper*). The eligible columns
+   are the ones that a valid, single-column, non-partial `PRIMARY KEY` or
+   `UNIQUE` index covers. The primary key is selected first; pick another one in
+   the *Column* box. Supported types: `smallint`, `integer`, `bigint`, `text` /
+   `varchar(n)` (and domains over them), and `uuid`.
+2. **Discovery** (read only, one `REPEATABLE READ` snapshot): every foreign key
+   that references the column, found in `pg_catalog`. That includes
+   self-references, composite foreign keys that contain the column, and
+   references to a referencing column that is itself unique (a "key of a
+   key", followed transitively). For each one the tool reads the exact
+   definition (`pg_get_constraintdef`), its `ON UPDATE` / `ON DELETE` rules, and
+   whether the child column is unique, has `CHECK`s or `UPDATE` triggers. It also
+   reads the identity kind (`ALWAYS` / `BY DEFAULT`), the owned sequence
+   (`pg_get_serial_sequence`), and the number of references to each value.
+3. **Map**: the editor lists every row with its current value, an editable new
+   value, up to three context columns (`name`, `code`, `title`, …) and the
+   number of references (hover for the count per child column).
+   - *Renumber* (start / step, default 1 / 1), *Shift by* an offset, *Reset
+     all* and *Show changed only*.
+   - Validation runs as you type. It flags values that don't parse for the
+     column type or don't fit, empty values, and duplicates, including a new
+     value that collides with a row you didn't change. Invalid rows turn red
+     with the reason; changed rows are highlighted.
+4. **Review**: the *Impact* panel lists every referencing column with the rows
+   it will update and badges (`TARGET`, `SELF-REF`, `CHILD UNIQUE`, `INDIRECT`,
+   `ON UPDATE CASCADE`, `TRIGGERS`). The *Safety* panel warns about `UPDATE`
+   triggers that will fire, identity `ALWAYS`, unique child columns, `CHECK`
+   constraints that the temporary values might break, row-level security, the
+   locks taken, the sequence resync, and soft references (ids stored without a
+   foreign key, which are not updated).
+5. **Act**: *Copy SQL*, *Save .sql…*, *Dry Run* (runs the exact script and
+   rolls it back, then shows the expected and actual row count of every
+   statement, or the PostgreSQL error and the statement that raised it), and
+   **Execute Remap…**. Execute asks for confirmation with a summary first, and
+   the tab reloads afterwards. Under *Temporary values* you can choose whether the
+   values used mid-swap are below the smallest value in use (negative, the
+   default) or above the largest. *Above* is the default when a remapped column
+   has a `CHECK` constraint such as `id > 0`.
+
+### The remap script
+
+| Step | Action |
+|---|---|
+| 1 | `BEGIN`, `SET LOCAL lock_timeout = '10s'` |
+| 2 | One `LOCK TABLE … IN ACCESS EXCLUSIVE MODE` for the target and every referencing table |
+| 3 | `CREATE TEMP TABLE _key_remap (old_val, tmp_val, new_val) ON COMMIT DROP`, filled in batches of 1000 rows |
+| 4 | A guard `DO` block aborts if any temporary value is already in use (for example rows added after the script was generated) |
+| 5 | Drop the incoming foreign keys |
+| 6 | Identity `ALWAYS` columns become `BY DEFAULT` |
+| 7 | Update the key and every unique child column in two phases (`old → tmp`, then `tmp → new`), so no unique index ever sees a collision, even for overlapping renumbers (3→1, 4→2, 5→3) or swaps (1↔2). Non-unique child columns are updated directly (`old → new`) |
+| 8 | Restore identity `ALWAYS` |
+| 9 | Re-add every foreign key with its original name and exact definition (`DEFERRABLE`, `NOT VALID`, `ON UPDATE` / `ON DELETE` included) |
+| 10 | `setval(pg_get_serial_sequence(…), max(key))` so new rows continue after the highest value (optional) |
+| 11 | `COMMIT` |
+
+Every update joins on `pg_temp._key_remap`. The script never touches
+`session_replication_role`, so triggers fire and constraints are rechecked
+when the foreign keys are re-added.
+
 ## What the generated script does
 
 | Step | Action |
@@ -460,7 +531,7 @@ against public CAs (webpki-roots). Custom CA files are not supported yet.
 cargo test     # unit tests: generator, quoting, template compiler, decoding, exports, ...
 
 # End-to-end against a real server (needs a superuser; creates and drops the
-# schemas rt / rt_deps / purge_t, the role rt_reader and the table
+# schemas rt / rt_deps / purge_t / remap_t, the role rt_reader and the table
 # public.dashboard_rw_test, so use a throwaway database):
 PG_REORDER_TEST_DSN="host=localhost port=5432 user=postgres dbname=postgres" \
   cargo test -- --test-threads=1
@@ -502,6 +573,24 @@ The test checks that:
   delete trigger logged stay);
 - a long scan can be cancelled.
 
+`tests/live_remap.rs` checks the key remapper against a schema with an identity
+`ALWAYS` key (custom start), a self-referencing foreign key, a `bigint` child
+with `ON UPDATE CASCADE` and an `UPDATE` trigger, a unique child column that is
+itself referenced (a key of a key), a `DEFERRABLE` and a composite `NOT VALID`
+foreign key, a `varchar` `UNIQUE` code column referenced by another table, and a
+`uuid` key. It checks that:
+- discovery finds the right columns, depth, identity, trigger, sequence,
+  foreign keys and reference counts;
+- an overlapping renumber dry run reports the expected counts and changes
+  nothing;
+- the real remap leaves every row and foreign key consistent with the mapping and
+  every constraint definition identical, with identity `ALWAYS` restored, the
+  sequence continuing after the new maximum, and the trigger fired once per
+  updated row;
+- swapping two text codes and two uuids works;
+- a stale script whose temporary values are now in use is stopped by the guard
+  and changes nothing.
+
 `tests/live_pg.rs` covers the migration generator:
 
 It builds a deliberately awkward table: a quoted reserved-word name,
@@ -530,6 +619,16 @@ Cascade Delete:
 - A scan takes at most 100,000 root rows; purge larger sets in batches.
 - A cycle of `NOT NULL`, non-deferrable foreign keys between tables is a
   blocker. Make one of them deferrable or nullable, or delete in two passes.
+
+Key / Value Remapper:
+
+- Only declared foreign keys are followed; values stored without a constraint
+  (soft references, JSON, other databases) are not updated.
+- Only single-column keys of integer, text / varchar or uuid type are supported.
+  A composite foreign key is updated only in the column that references the key.
+- At most 100,000 rows can be loaded into the editor.
+- Every table involved is locked `ACCESS EXCLUSIVE` while the script runs, and
+  foreign keys are revalidated when re-added (a full scan of each child).
 
 Column Reorderer:
 
@@ -564,6 +663,9 @@ src/sql/purge_generator.rs cascade-delete planner (staging, cycle breaks, delete
 src/sql/purge_restore.rs  restore script for a purge (INSERTs in insert order, FK UPDATEs)
 src/model/purge.rs       foreign-key graph, purge plan, impact and dry-run types
 src/db/fk_graph.rs       FK graph introspection, read-only scan, row pages, backup, dry run / purge
+src/sql/remap_generator.rs key remap validation, renumber / shift, temporary values, script and warnings
+src/model/remap.rs       remap target, referencing columns and foreign keys
+src/db/remap.rs          remap discovery (candidates, FK closure, references) and dry run / execute
 src/query/template.rs    {{placeholder}} compiler -> $1..$N, typed parameter values
 src/query/executor.rs    read-only transaction, typed binds, portal row limit
 src/query/decode.rs      generic binary decoding of any PostgreSQL type
@@ -573,7 +675,9 @@ src/ui/tabs/mod.rs       ToolTab trait, ToolKind registry, shared AppContext
 src/ui/tabs/column_reorder.rs  Column Reorderer tab
 src/ui/tabs/query_dashboard.rs Query Dashboard tab (editor, parameters, run bar, footer)
 src/ui/tabs/cascade_delete.rs  Cascade Delete / Purge tab
+src/ui/tabs/key_remap.rs Key / Value Remapper tab
 src/ui/widgets/data_table.rs   virtualized results table and row inspector (shared)
+src/ui/widgets/script_view.rs  read-only highlighted SQL script view (shared)
 src/ui/toast.rs          toast notifications
 src/ui/reorder.rs        drag-and-drop column list
 src/ui/highlight.rs      SQL syntax highlighting
@@ -581,4 +685,5 @@ src/ui/devtools.rs       debug-build-only screenshot automation
 tests/live_pg.rs         end-to-end migration tests against PostgreSQL
 tests/live_query.rs      end-to-end dashboard / decoding tests against PostgreSQL
 tests/live_purge.rs      end-to-end cascade delete tests against PostgreSQL
+tests/live_remap.rs      end-to-end key remap tests against PostgreSQL
 ```

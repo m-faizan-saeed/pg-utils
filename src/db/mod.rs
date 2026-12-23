@@ -18,6 +18,7 @@
 
 pub mod fk_graph;
 pub mod introspect;
+pub mod remap;
 
 use std::collections::HashMap;
 use std::fmt;
@@ -165,6 +166,8 @@ pub enum DbCommand {
     RunQuery(Box<QueryRequest>),
     /// Run a cascade-delete operation on a pooled session (concurrently).
     Purge(Box<fk_graph::PurgeRequest>),
+    /// Run a key-remap operation on a pooled session (concurrently).
+    Remap(Box<remap::RemapRequest>),
 }
 
 #[derive(Debug)]
@@ -196,6 +199,11 @@ pub enum DbEvent {
         tab: u64,
         request: u64,
         result: Result<Box<fk_graph::PurgeResponse>, String>,
+    },
+    RemapFinished {
+        tab: u64,
+        request: u64,
+        result: Result<Box<remap::RemapResponse>, String>,
     },
 }
 
@@ -435,11 +443,13 @@ impl DbHandle {
 enum Work<'a> {
     Query(&'a QueryRequest),
     Purge(&'a fk_graph::PurgeRequest),
+    Remap(&'a remap::RemapRequest),
 }
 
 enum Output {
     Query(QueryOutput),
     Purge(fk_graph::PurgeResponse),
+    Remap(remap::RemapResponse),
 }
 
 /// Idle sessions kept for reuse.
@@ -486,7 +496,7 @@ impl QueryPool {
     async fn run(&self, request: &QueryRequest) -> Result<QueryOutput, String> {
         match self.with_session(Work::Query(request)).await? {
             Output::Query(out) => Ok(out),
-            Output::Purge(_) => Err("internal error: unexpected purge result".into()),
+            _ => Err("internal error: unexpected result".into()),
         }
     }
 
@@ -496,7 +506,14 @@ impl QueryPool {
     ) -> Result<fk_graph::PurgeResponse, String> {
         match self.with_session(Work::Purge(request)).await? {
             Output::Purge(out) => Ok(out),
-            Output::Query(_) => Err("internal error: unexpected query result".into()),
+            _ => Err("internal error: unexpected result".into()),
+        }
+    }
+
+    async fn remap(&self, request: &remap::RemapRequest) -> Result<remap::RemapResponse, String> {
+        match self.with_session(Work::Remap(request)).await? {
+            Output::Remap(out) => Ok(out),
+            _ => Err("internal error: unexpected result".into()),
         }
     }
 
@@ -507,6 +524,7 @@ impl QueryPool {
         let (request, repeatable) = match work {
             Work::Query(r) => (r.request, r.read_only),
             Work::Purge(r) => (r.request, r.op.is_repeatable()),
+            Work::Remap(r) => (r.request, r.op.is_repeatable()),
         };
         let (generation, params, idle) = {
             let mut s = self.state.lock().map_err(|_| "session pool unavailable")?;
@@ -528,6 +546,7 @@ impl QueryPool {
             let result = match work {
                 Work::Query(r) => executor::execute(&mut client, r).await.map(Output::Query),
                 Work::Purge(r) => fk_graph::run(&mut client, &r.op).await.map(Output::Purge),
+                Work::Remap(r) => remap::run(&mut client, &r.op).await.map(Output::Remap),
             };
             let still_wanted = self
                 .running
@@ -696,6 +715,20 @@ impl Worker {
                     tokio::spawn(async move {
                         let result = pool.purge(&request).await.map(Box::new);
                         let _ = events.send(DbEvent::PurgeFinished {
+                            tab: request.tab,
+                            request: request.request,
+                            result,
+                        });
+                        notify();
+                    });
+                }
+                DbCommand::Remap(request) => {
+                    let pool = self.pool.clone();
+                    let events = self.events.clone();
+                    let notify = self.notify.clone();
+                    tokio::spawn(async move {
+                        let result = pool.remap(&request).await.map(Box::new);
+                        let _ = events.send(DbEvent::RemapFinished {
                             tab: request.tab,
                             request: request.request,
                             result,

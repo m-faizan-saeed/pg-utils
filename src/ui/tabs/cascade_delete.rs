@@ -26,12 +26,12 @@ use egui::collapsing_header::CollapsingState;
 use egui::text::LayoutJob;
 use egui::{
     Align, Color32, CornerRadius, FontId, Frame, Id, Key, Layout, Margin, Modifiers, RichText,
-    ScrollArea, Stroke, TextEdit, Ui,
+    ScrollArea, TextEdit, Ui,
 };
 
 use super::{
     AMBER, AppContext, ConnectionChange, GREEN, RED, SaveFile, TabBadge, TabId, ToolKind, ToolTab,
-    chip, error_frame,
+    chip, error_frame, warning_row,
 };
 use crate::db::fk_graph::{
     BackupData, BackupFormat, PurgeOp, PurgeRequest, PurgeResponse, RowsPage, ScanResult, Selection,
@@ -2069,30 +2069,6 @@ fn all_warnings(s: &Scanned, threshold: u64) -> Vec<SafetyWarning> {
     ));
     w.sort_by_key(|w| std::cmp::Reverse(w.severity));
     w
-}
-
-fn severity_color(severity: Severity) -> Color32 {
-    match severity {
-        Severity::Info => BLUE,
-        Severity::Warning => AMBER,
-        Severity::Blocker => RED,
-    }
-}
-
-fn warning_row(ui: &mut Ui, w: &SafetyWarning) {
-    let color = severity_color(w.severity);
-    Frame::new()
-        .stroke(Stroke::new(1.0, color.gamma_multiply(0.5)))
-        .corner_radius(CornerRadius::same(4))
-        .inner_margin(Margin::symmetric(8, 4))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                chip(ui, w.severity.label(), color);
-                ui.label(RichText::new(&w.title).strong());
-            });
-            ui.add(egui::Label::new(RichText::new(&w.detail).small()).wrap());
-        });
 }
 
 /// Step-by-step comparison of a dry run or execution with the preview.
