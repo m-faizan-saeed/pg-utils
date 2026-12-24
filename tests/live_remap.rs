@@ -146,11 +146,21 @@ impl Worker {
     }
 
     async fn load(&mut self, table: &str, column: Option<&str>) -> RemapLoad {
+        self.load_where(table, column, None).await
+    }
+
+    async fn load_where(
+        &mut self,
+        table: &str,
+        column: Option<&str>,
+        filter: Option<&str>,
+    ) -> RemapLoad {
         match self
             .call(RemapOp::Load {
                 schema: "remap_t".into(),
                 table: table.into(),
                 column: column.map(Into::into),
+                filter: filter.map(Into::into),
             })
             .await
             .unwrap()
@@ -158,6 +168,24 @@ impl Worker {
             RemapResponse::Loaded(l) => *l,
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    /// The keys matching `filter` on remap_t.category, sorted.
+    async fn scope(&mut self, filter: &str) -> Result<Vec<String>, String> {
+        self.call(RemapOp::Scope {
+            schema: "remap_t".into(),
+            table: "category".into(),
+            column: "id".into(),
+            filter: filter.into(),
+        })
+        .await
+        .map(|r| match r {
+            RemapResponse::Scoped(mut keys) => {
+                keys.sort();
+                keys
+            }
+            other => panic!("unexpected {other:?}"),
+        })
     }
 
     async fn run(&mut self, script: &Arc<RemapScript>, commit: bool) -> DryRunResult {
@@ -312,10 +340,11 @@ async fn remap_end_to_end() {
 
     // ---- overlapping renumber 3..6 -> 1..4: dry run -----------------------------------
     let spec = ValueSpec::of(&t);
-    let inputs: Vec<String> = generator::renumber(&spec, &t.rows, 1, 1)
+    let all: Vec<usize> = (0..t.rows.len()).collect();
+    let inputs: Vec<String> = generator::renumber(&spec, &t.rows, &all, 1, 1)
         .unwrap()
         .into_iter()
-        .map(Option::unwrap)
+        .map(|(_, v)| v)
         .collect();
     let (script, entries) = build(&t, &inputs);
     let dry = w.run(&script, false).await;
@@ -431,6 +460,82 @@ async fn remap_end_to_end() {
     )
     .await;
     assert_eq!(one, ["22222222-2222-4222-8222-222222222222"]);
+
+    // ---- WHERE filter: only the matching rows are in scope ---------------------------------
+    // Ids are 1..5 now (5 is the row added to check the sequence). The load brings the scope of its filter, in the same
+    // snapshot; a trailing comment is fine.
+    let load = w
+        .load_where("category", None, Some("id >= 3 -- the last two"))
+        .await;
+    let mut keys = load.scope.expect("scope").expect("filter ok");
+    keys.sort();
+    assert_eq!(keys, ["3", "4", "5"]);
+    // Subqueries and the table name as qualifier work.
+    assert_eq!(
+        w.scope("category.id IN (SELECT category_id FROM remap_t.product WHERE title = 'p2')")
+            .await
+            .unwrap(),
+        ["3"]
+    );
+    // Rejected before it reaches the server, or by the server.
+    let err = w
+        .scope("true; DELETE FROM remap_t.product")
+        .await
+        .unwrap_err();
+    assert!(err.contains("Invalid filter"), "{err}");
+    let err = w.scope("no_such_column = 1").await.unwrap_err();
+    assert!(err.contains("no_such_column"), "{err}");
+    // Read only: a filter with a side effect fails.
+    let before_seq: Vec<String> = strings(
+        &client,
+        "SELECT last_value::text FROM remap_t.category_id_seq",
+    )
+    .await;
+    let err = w
+        .scope("nextval('remap_t.category_id_seq') > 0")
+        .await
+        .unwrap_err();
+    assert!(err.contains("read-only"), "{err}");
+    assert_eq!(
+        strings(
+            &client,
+            "SELECT last_value::text FROM remap_t.category_id_seq"
+        )
+        .await,
+        before_seq
+    );
+    // A broken filter doesn't break the load itself.
+    let load = w.load_where("category", None, Some("nope > 1")).await;
+    assert!(load.target.is_some());
+    assert!(load.scope.unwrap().is_err());
+
+    // Open a gap at 3: shift the rows in scope (id >= 3) up by one.
+    let t = load.target.unwrap();
+    let scoped: Vec<usize> = (0..t.rows.len())
+        .filter(|&i| keys.iter().any(|k| Some(k) == t.rows[i].value.as_ref()))
+        .collect();
+    let mut inputs: Vec<String> = t.rows.iter().map(|r| r.value.clone().unwrap()).collect();
+    generator::shift(&mut inputs, &scoped, 1);
+    assert_eq!(inputs, ["1", "2", "4", "5", "6"]);
+    let (script, _) = build(&t, &inputs);
+    let done = w.run(&script, true).await;
+    assert!(done.error.is_none(), "{:?}", done.error);
+    assert_eq!(
+        strings(
+            &client,
+            "SELECT coalesce(name, code) || '=' || id FROM remap_t.category ORDER BY id"
+        )
+        .await,
+        ["Alpha=1", "Beta=2", "Gamma=4", "Delta=5", "e=6"]
+    );
+    assert_eq!(
+        strings(
+            &client,
+            "SELECT count(*)::text FROM remap_t.product WHERE category_id = 3"
+        )
+        .await,
+        ["0"]
+    );
 
     // ---- a stale script stops at the guard and changes nothing ----------------------------
     let t = w.load("category", None).await.target.unwrap();

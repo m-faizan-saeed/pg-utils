@@ -216,28 +216,30 @@ pub fn mapping(rows: &[ParentRow], validation: &Validation) -> Vec<(String, Stri
 
 // ---- helpers ----------------------------------------------------------------------
 
-/// New values for "Renumber sequentially": the rows in the order of their
-/// current value get `start`, `start + step`, ... (`None` for rows whose key
-/// is `NULL`).
+/// New values for "Renumber sequentially": the rows `targets` (indexes into
+/// `rows`), in the order of their current value, get `start`,
+/// `start + step`, ... Rows whose key is `NULL` are skipped. Returns
+/// `(row, new value)` pairs.
 pub fn renumber(
     spec: &ValueSpec,
     rows: &[ParentRow],
+    targets: &[usize],
     start: i64,
     step: i64,
-) -> Result<Vec<Option<String>>, String> {
+) -> Result<Vec<(usize, String)>, String> {
     if !spec.kind.is_integer() {
         return Err("renumbering needs an integer column".into());
     }
     if step == 0 {
         return Err("the step must not be 0".into());
     }
-    let mut order: Vec<(i64, usize)> = rows
+    let mut order: Vec<(i64, usize)> = targets
         .iter()
-        .enumerate()
-        .filter_map(|(i, r)| Some((r.value.as_ref()?.parse().ok()?, i)))
+        .filter_map(|&i| Some((rows.get(i)?.value.as_ref()?.parse().ok()?, i)))
         .collect();
     order.sort_unstable();
-    let mut out = vec![None; rows.len()];
+    order.dedup();
+    let mut out = Vec::with_capacity(order.len());
     for (n, &(_, i)) in order.iter().enumerate() {
         let v = i128::from(start) + i128::from(step) * n as i128;
         let (lo, hi) = spec.range.unwrap_or((i64::MIN, i64::MAX));
@@ -247,21 +249,21 @@ pub fn renumber(
                 order.len()
             ));
         }
-        out[i] = Some(v.to_string());
+        out.push((i, v.to_string()));
     }
     Ok(out)
 }
 
-/// "Shift by offset": add `offset` to every input that is an integer.
-/// Results out of range are kept so validation reports them.
-pub fn shift(inputs: &[String], offset: i64) -> Vec<String> {
-    inputs
-        .iter()
-        .map(|s| match s.trim().parse::<i64>() {
-            Ok(v) => (i128::from(v) + i128::from(offset)).to_string(),
-            Err(_) => s.clone(),
-        })
-        .collect()
+/// "Shift by offset": add `offset` to the inputs `targets` (indexes into
+/// `inputs`) that are integers. Results out of range are kept so
+/// validation reports them.
+pub fn shift(inputs: &mut [String], targets: &[usize], offset: i64) {
+    for &i in targets {
+        let Some(s) = inputs.get_mut(i) else { continue };
+        if let Ok(v) = s.trim().parse::<i64>() {
+            *s = (i128::from(v) + i128::from(offset)).to_string();
+        }
+    }
 }
 
 // ---- temporary values ---------------------------------------------------------------
@@ -1162,8 +1164,8 @@ mod tests {
     fn overlapping_renumber_uses_unused_negative_temporaries() {
         let t = target(&[3, 4, 5, 6]);
         let spec = ValueSpec::of(&t);
-        let new = renumber(&spec, &t.rows, 1, 1).unwrap();
-        let input: Vec<String> = new.into_iter().map(Option::unwrap).collect();
+        let new = renumber(&spec, &t.rows, &[0, 1, 2, 3], 1, 1).unwrap();
+        let input: Vec<String> = new.into_iter().map(|(_, v)| v).collect();
         assert_eq!(input, ["1", "2", "3", "4"]);
         let v = validate(&spec, &t.rows, &input);
         assert!(v.ok(), "{v:?}");
@@ -1217,8 +1219,36 @@ mod tests {
         // The int8 referencing column does not widen the int4 target.
         let v = validate(&spec, &t.rows, &inputs(&["3000000000", "4", "5"]));
         assert!(v.rows[0].error.as_ref().unwrap().contains("out of range"));
-        assert!(renumber(&spec, &t.rows, i64::from(i32::MAX), 1).is_err());
-        assert_eq!(shift(&inputs(&["3", "x"]), -2), ["1", "x"]);
+        assert!(renumber(&spec, &t.rows, &[0, 1], i64::from(i32::MAX), 1).is_err());
+        let mut v = inputs(&["3", "x", "7"]);
+        shift(&mut v, &[0, 1], -2);
+        assert_eq!(v, ["1", "x", "7"]);
+    }
+
+    #[test]
+    fn helpers_on_a_subset_open_a_gap() {
+        // Make room for a new id 4: shift rows 4.. (indexes 3..) up by one.
+        let t = target(&[1, 2, 3, 4, 5, 6]);
+        let spec = ValueSpec::of(&t);
+        let mut input: Vec<String> = t.rows.iter().map(|r| r.value.clone().unwrap()).collect();
+        shift(&mut input, &[3, 4, 5], 1);
+        assert_eq!(input, ["1", "2", "3", "5", "6", "7"]);
+        let v = validate(&spec, &t.rows, &input);
+        assert!(v.ok(), "{v:?}");
+        assert_eq!(v.changed, 3);
+        let map = mapping(&t.rows, &v);
+        let e = entries(&spec, TmpStrategy::BelowMin, &map, &used_values(&t, &v)).unwrap();
+        assert_eq!(simulate(&[1, 2, 3, 4, 5, 6], &e), [1, 2, 3, 5, 6, 7]);
+        // Shifting into an untouched row is a duplicate.
+        let mut input: Vec<String> = t.rows.iter().map(|r| r.value.clone().unwrap()).collect();
+        shift(&mut input, &[3, 4], 1);
+        let v = validate(&spec, &t.rows, &input);
+        assert!(v.rows[4].error.as_ref().unwrap().contains("already has"));
+        // Renumber only some rows, in the order of their current value,
+        // whatever order the indexes come in.
+        let new = renumber(&spec, &t.rows, &[5, 3, 4], 10, 5).unwrap();
+        assert_eq!(new, [(3, "10".into()), (4, "15".into()), (5, "20".into())]);
+        assert!(renumber(&spec, &t.rows, &[], 1, 1).unwrap().is_empty());
     }
 
     #[test]

@@ -1,6 +1,8 @@
 //! Key / value remapper on the database: catalog introspection of the key
 //! column and everything referencing it, the parent rows with reference
-//! counts (read only), and running the remap script (dry run or for real).
+//! counts (read only), the rows matching an optional `WHERE` filter (read
+//! only, like the purge scan), and running the remap script (dry run or for
+//! real).
 //! Every operation runs on a pooled session (see [`super::DbCommand::Remap`]).
 
 use std::collections::{HashMap, VecDeque};
@@ -16,6 +18,7 @@ use crate::model::remap::{
     RemapFk, RemapTarget, ValueKind,
 };
 use crate::sql::ident::{qualified, quote_ident};
+use crate::sql::purge_generator::validate_filter;
 use crate::sql::remap_generator::RemapScript;
 
 /// Context columns shown next to each key, at most.
@@ -51,6 +54,16 @@ pub enum RemapOp {
         schema: String,
         table: String,
         column: Option<String>,
+        /// A `WHERE` condition on the table: [`RemapLoad::scope`] lists the
+        /// keys of the rows matching it.
+        filter: Option<String>,
+    },
+    /// The key values (as text) of the rows matching `filter` (read only).
+    Scope {
+        schema: String,
+        table: String,
+        column: String,
+        filter: String,
     },
     /// Run the script: a dry run (`commit: false`, always rolled back) or
     /// the real remap.
@@ -72,11 +85,15 @@ pub struct RemapLoad {
     pub candidates: Vec<KeyCandidate>,
     /// `None` when the table has no remappable column.
     pub target: Option<RemapTarget>,
+    /// With a filter: the key values of the rows matching it, or why the
+    /// filter failed (the rest of the load still succeeds).
+    pub scope: Option<Result<Vec<String>, String>>,
 }
 
 #[derive(Debug)]
 pub enum RemapResponse {
     Loaded(Box<RemapLoad>),
+    Scoped(Vec<String>),
     Ran(DryRunResult),
 }
 
@@ -86,9 +103,27 @@ pub async fn run(client: &mut Client, op: &RemapOp) -> Result<RemapResponse, Str
             schema,
             table,
             column,
-        } => load(client, schema, table, column.as_deref())
+            filter,
+        } => load(client, schema, table, column.as_deref(), filter.as_deref())
             .await
             .map(|l| RemapResponse::Loaded(Box::new(l))),
+        RemapOp::Scope {
+            schema,
+            table,
+            column,
+            filter,
+        } => {
+            let tx = client
+                .build_transaction()
+                .isolation_level(IsolationLevel::RepeatableRead)
+                .read_only(true)
+                .start()
+                .await
+                .map_err(pg)?;
+            let keys = scope_keys(&tx, schema, table, column, filter).await?;
+            tx.rollback().await.map_err(pg)?;
+            Ok(RemapResponse::Scoped(keys))
+        }
         RemapOp::Run { script, commit } => Ok(RemapResponse::Ran(
             run_script(client, script, *commit).await,
         )),
@@ -271,6 +306,7 @@ async fn load(
     schema: &str,
     table: &str,
     column: Option<&str>,
+    filter: Option<&str>,
 ) -> Result<RemapLoad, String> {
     let tx = client
         .build_transaction()
@@ -279,7 +315,13 @@ async fn load(
         .start()
         .await
         .map_err(pg)?;
-    // Fully qualified names in format_type / pg_get_constraintdef.
+    // Fully qualified names in format_type / pg_get_constraintdef; the
+    // session's search_path comes back for the user's filter.
+    let search_path: String = tx
+        .query_one("SELECT pg_catalog.current_setting('search_path')", &[])
+        .await
+        .map_err(pg)?
+        .get(0);
     tx.batch_execute("SET LOCAL search_path = ''")
         .await
         .map_err(pg)?;
@@ -325,6 +367,7 @@ async fn load(
         return Ok(RemapLoad {
             candidates,
             target: None,
+            scope: None,
         });
     };
     let attnum: i16 = tx
@@ -473,6 +516,21 @@ async fn load(
             .collect();
         refs.push(counts);
     }
+
+    // ---- rows matching the filter (last: a failing filter aborts the
+    // transaction) ----------------------------------------------------------------
+    let scope = match filter.filter(|f| !f.trim().is_empty()) {
+        Some(f) => {
+            tx.execute(
+                "SELECT pg_catalog.set_config('search_path', $1, true)",
+                &[&search_path],
+            )
+            .await
+            .map_err(pg)?;
+            Some(scope_keys(&tx, schema, table, &target_col.column, f).await)
+        }
+        None => None,
+    };
     tx.rollback().await.map_err(pg)?;
 
     Ok(RemapLoad {
@@ -488,7 +546,35 @@ async fn load(
             rows,
             refs,
         }),
+        scope,
     })
+}
+
+/// The key values of the rows matching the user's `WHERE` condition, run
+/// inside a read-only transaction (so a function with side effects in the
+/// filter fails) and checked like the purge filter (no `;`, balanced
+/// parentheses, closed strings and comments). Column names in the filter
+/// refer to the table, unqualified or as `table.column`.
+async fn scope_keys(
+    tx: &Transaction<'_>,
+    schema: &str,
+    table: &str,
+    column: &str,
+    filter: &str,
+) -> Result<Vec<String>, String> {
+    validate_filter(filter).map_err(|e| format!("Invalid filter: {e}"))?;
+    let key = quote_ident(column);
+    let sql = format!(
+        "SELECT {key}::text FROM {} WHERE {key} IS NOT NULL AND (\n{filter}\n)",
+        qualified(schema, table)
+    );
+    Ok(tx
+        .query(&sql, &[])
+        .await
+        .map_err(pg_sql(&sql))?
+        .iter()
+        .map(|r| r.get(0))
+        .collect())
 }
 
 // ---- running the script ------------------------------------------------------------------

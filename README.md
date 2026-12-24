@@ -305,11 +305,26 @@ two new values collide halfway. This tool does it in one checked transaction.
    whether the child column is unique, has `CHECK`s or `UPDATE` triggers. It also
    reads the identity kind (`ALWAYS` / `BY DEFAULT`), the owned sequence
    (`pg_get_serial_sequence`), and the number of references to each value.
-3. **Map**: the editor lists every row with its current value, an editable new
-   value, up to three context columns (`name`, `code`, `title`, …) and the
-   number of references (hover for the count per child column).
-   - *Renumber* (start / step, default 1 / 1), *Shift by* an offset, *Reset
-     all* and *Show changed only*.
+3. **Map**: the editor lists every row with its position (`#`), its current
+   value, an editable new value, up to three context columns (`name`, `code`,
+   `title`, …) and the number of references (hover for the count per child
+   column).
+   - **WHERE** (optional): a condition on the table, as in the purge tool,
+     such as `id >= 4 AND tenant = 1`. It is checked the same way (no `;`,
+     balanced parentheses, closed strings and comments) and runs read only on
+     the server, with your `search_path`. Only the matching rows are listed,
+     and the helpers never change a row outside the filter. Apply or clear it
+     at any time; your edits are kept. *Show rows outside WHERE* lists the other
+     rows too, dimmed. Every row still counts for the duplicate checks, and an
+     invalid row hidden by a filter is announced above the table.
+   - *Renumber* (start / step, default 1 / 1) and *Shift by* an offset change
+     the rows under **Apply to**: all shown rows (after the WHERE filter, the
+     text filter and *Show changed only*), or a range `#from` to `#to` of them.
+     Right-click a row's `#` to apply the helpers from that row on, up to it,
+     or to it only. For example, to make room for a new id 4, choose rows #4 to
+     the end and *Shift by* 1. The overlapping update is collision-free, like
+     any other remap.
+   - *Reset all* (every row) and *Show changed only*.
    - Validation runs as you type. It flags values that don't parse for the
      column type or don't fit, empty values, and duplicates, including a new
      value that collides with a row you didn't change. Invalid rows turn red
@@ -583,6 +598,11 @@ foreign key, a `varchar` `UNIQUE` code column referenced by another table, and a
   foreign keys and reference counts;
 - an overlapping renumber dry run reports the expected counts and changes
   nothing;
+- a WHERE filter selects the right keys, with subqueries and comments; `;`,
+  unknown columns and side effects (`nextval()` in a read-only transaction)
+  are refused, and a broken filter doesn't break the load;
+- shifting the rows matching `id >= 3` up by one opens a gap, and the
+  referencing rows follow;
 - the real remap leaves every row and foreign key consistent with the mapping and
   every constraint definition identical, with identity `ALWAYS` restored, the
   sequence continuing after the new maximum, and the trigger fired once per

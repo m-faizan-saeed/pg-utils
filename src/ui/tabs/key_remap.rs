@@ -6,8 +6,11 @@
 //! transitively, and the number of referencing rows per value (read only,
 //! see `db::remap`).
 //!
-//! Edit the new values in the mapping table (or *Renumber* / *Shift*); they
-//! are validated as you type. The impact panel lists every referencing
+//! An optional `WHERE` condition (run read only on the server, checked like
+//! the purge filter) narrows the rows listed; *Renumber* / *Shift* change
+//! the rows shown, or a `#` range of them, and never a row outside the
+//! filter. Edit the new values in the mapping table (or use the helpers);
+//! every row, shown or not, is validated as you type. The impact panel lists every referencing
 //! column with its affected rows, the drawer shows the collision-safe script
 //! (`sql::remap_generator`), a dry run (always rolled back) and, after a
 //! confirmation, the real remap. The table is reloaded afterwards.
@@ -28,6 +31,7 @@ use crate::db::{DbCommand, DbEvent};
 use crate::model::TableSummary;
 use crate::model::purge::{DryRunResult, SafetyWarning, Severity};
 use crate::model::remap::{Identity, KeyCandidate, RefAction, RemapTarget};
+use crate::sql::purge_generator::validate_filter;
 use crate::sql::remap_generator::{
     self as generator, Phase, RemapEntry, RemapHeader, RemapScript, ScriptOptions, StatementKind,
     TmpStrategy, Validation, ValueSpec,
@@ -43,14 +47,21 @@ const ROW_HEIGHT: f32 = 24.0;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Job {
     Load,
-    DryRun { version: u64 },
-    Execute { version: u64 },
+    /// The rows matching the `WHERE` filter.
+    Scope,
+    DryRun {
+        version: u64,
+    },
+    Execute {
+        version: u64,
+    },
 }
 
 impl Job {
     fn describe(self) -> &'static str {
         match self {
             Self::Load => "Loading the key and its references",
+            Self::Scope => "Applying the WHERE filter",
             Self::DryRun { .. } => "Dry run (rolled back)",
             Self::Execute { .. } => "Remapping",
         }
@@ -84,8 +95,12 @@ struct Editor {
     /// Bumped on every edit.
     version: u64,
     validation: Validation,
-    /// Rows shown: (version, filter, changed only) -> indexes.
-    view: Option<((u64, String, bool), Vec<usize>)>,
+    /// Per row: matches the `WHERE` filter (`None`: no filter, every row).
+    scope: Option<Vec<bool>>,
+    /// Bumped when `scope` changes.
+    scope_gen: u64,
+    /// Rows shown, in key order, for one state of the edits and options.
+    view: Option<(ViewKey, Vec<usize>)>,
     built: Option<Built>,
     dry_run: Option<(u64, DryRunResult)>,
 }
@@ -105,6 +120,8 @@ impl Editor {
             inputs,
             version: 0,
             validation,
+            scope: None,
+            scope_gen: 0,
             view: None,
             built: None,
             dry_run: None,
@@ -114,6 +131,75 @@ impl Editor {
     fn edited(&mut self) {
         self.version += 1;
         self.validation = generator::validate(&self.spec, &self.target.rows, &self.inputs);
+    }
+
+    /// Mark the rows whose key is in `keys` (`None`: drop the filter).
+    fn set_scope(&mut self, keys: Option<Vec<String>>) {
+        self.scope = keys.map(|keys| {
+            let keys: std::collections::HashSet<String> = keys.into_iter().collect();
+            self.target
+                .rows
+                .iter()
+                .map(|r| r.value.as_ref().is_some_and(|v| keys.contains(v)))
+                .collect()
+        });
+        self.scope_gen += 1;
+    }
+
+    fn in_scope(&self, i: usize) -> bool {
+        self.scope.as_ref().is_none_or(|s| s[i])
+    }
+
+    fn scoped_rows(&self) -> usize {
+        self.scope
+            .as_ref()
+            .map_or(self.target.rows.len(), |s| s.iter().filter(|&&m| m).count())
+    }
+
+    /// Rows shown in the mapping table, in key order.
+    fn view(&mut self, o: &ViewOptions) -> &[usize] {
+        let key = (
+            self.version,
+            self.scope_gen,
+            o.filter.clone(),
+            o.changed_only,
+            o.outside,
+        );
+        if self.view.as_ref().map(|(k, _)| k) != Some(&key) {
+            let rows: Vec<usize> = (0..self.target.rows.len())
+                .filter(|&i| o.outside || self.in_scope(i))
+                .filter(|&i| !o.changed_only || self.validation.rows[i].changed)
+                .filter(|&i| {
+                    if o.filter.is_empty() {
+                        return true;
+                    }
+                    let r = &self.target.rows[i];
+                    r.value
+                        .iter()
+                        .chain(r.context.iter().flatten())
+                        .chain(std::iter::once(&self.inputs[i]))
+                        .any(|s| s.to_lowercase().contains(&o.filter))
+                })
+                .collect();
+            self.view = Some((key, rows));
+        }
+        self.view.as_ref().map_or(&[], |(_, v)| v.as_slice())
+    }
+
+    /// The rows Renumber / Shift change: the shown rows (positions
+    /// `from..=to` of them, 1-based, with a range) inside the `WHERE`
+    /// filter.
+    fn targets(&mut self, o: &ViewOptions, range: Option<(usize, usize)>) -> Vec<usize> {
+        let view = self.view(o).to_vec();
+        let (lo, hi) = range.map_or((0, view.len()), |(a, b)| {
+            let lo = a.saturating_sub(1).min(view.len());
+            (lo, b.clamp(lo, view.len()))
+        });
+        view[lo..hi]
+            .iter()
+            .copied()
+            .filter(|&i| self.in_scope(i))
+            .collect()
     }
 
     /// Changed rows of column `col` (target: changed keys; referencing
@@ -148,6 +234,27 @@ impl Editor {
         oids.dedup();
         oids.len()
     }
+}
+
+/// (edit version, scope generation, text filter, changed only, outside).
+type ViewKey = (u64, u64, String, bool, bool);
+
+/// What the mapping table shows.
+struct ViewOptions {
+    /// Lower-cased text filter.
+    filter: String,
+    changed_only: bool,
+    /// Also rows outside the `WHERE` filter.
+    outside: bool,
+}
+
+/// A right-click on a row's `#`.
+#[derive(Clone, Copy)]
+enum RangeAction {
+    From(usize),
+    To(usize),
+    Only(usize),
+    All,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -193,6 +300,17 @@ pub struct KeyRemapTab {
     switch: Option<Switch>,
     executed: Option<Executed>,
     helper_error: Option<String>,
+    /// The `WHERE` condition being typed.
+    where_text: String,
+    /// The condition the editor's scope was computed with (`None`: every row).
+    where_applied: Option<String>,
+    /// The condition of the running scope request.
+    where_requested: Option<String>,
+    where_error: Option<String>,
+    /// Also list the rows outside the `WHERE` filter.
+    show_outside: bool,
+    /// Helpers change shown rows `#from..=#to` only (1-based).
+    range: Option<(usize, usize)>,
 }
 
 impl KeyRemapTab {
@@ -218,6 +336,12 @@ impl KeyRemapTab {
             switch: None,
             executed: None,
             helper_error: None,
+            where_text: String::new(),
+            where_applied: None,
+            where_requested: None,
+            where_error: None,
+            show_outside: false,
+            range: None,
         }
     }
 
@@ -240,6 +364,14 @@ impl KeyRemapTab {
             self.executed = None;
             self.filter.clear();
             self.strategy = None;
+            // The condition is about the old table's columns.
+            self.cancel(app, Job::Scope);
+            self.where_text.clear();
+            self.where_applied = None;
+            self.where_requested = None;
+            self.where_error = None;
+            self.show_outside = false;
+            self.range = None;
         }
         self.load(app);
     }
@@ -266,22 +398,81 @@ impl KeyRemapTab {
         });
     }
 
-    fn load(&mut self, app: &mut AppContext) {
-        let Some(t) = &self.table else { return };
-        if app.connected().is_none() {
-            return;
-        }
-        // A newer load supersedes the running one.
-        for p in self.pending.iter().filter(|p| p.job == Job::Load) {
+    /// Cancel the running `job`s.
+    fn cancel(&mut self, app: &mut AppContext, job: Job) {
+        for p in self.pending.iter().filter(|p| p.job == job) {
             app.db.cancel_query(p.request);
         }
-        self.pending.retain(|p| p.job != Job::Load);
+        self.pending.retain(|p| p.job != job);
+    }
+
+    fn load(&mut self, app: &mut AppContext) {
+        if self.table.is_none() || app.connected().is_none() {
+            return;
+        }
+        // A newer load supersedes the running one (and the load brings the
+        // scope of the applied filter with it).
+        self.cancel(app, Job::Load);
+        self.cancel(app, Job::Scope);
+        self.where_requested = None;
+        let Some(t) = &self.table else { return };
         let op = RemapOp::Load {
             schema: t.schema.clone(),
             table: t.name.clone(),
             column: self.column.clone(),
+            filter: self.where_applied.clone(),
         };
         self.send(app, op, Job::Load);
+    }
+
+    /// Apply the typed `WHERE` condition (an empty one clears the filter).
+    fn apply_where(&mut self, app: &mut AppContext) {
+        let text = self.where_text.trim().to_owned();
+        if text.is_empty() {
+            self.clear_where(app);
+            return;
+        }
+        if let Err(e) = validate_filter(&text) {
+            self.where_error = Some(format!("Invalid filter: {e}"));
+            return;
+        }
+        if app.connected().is_none() {
+            self.where_error = Some("Not connected.".into());
+            return;
+        }
+        let (Some(t), Some(e)) = (&self.table, &self.editor) else {
+            return;
+        };
+        let op = RemapOp::Scope {
+            schema: t.schema.clone(),
+            table: t.name.clone(),
+            column: e.target.target().column.clone(),
+            filter: text.clone(),
+        };
+        self.cancel(app, Job::Scope);
+        self.where_error = None;
+        self.where_requested = Some(text);
+        self.send(app, op, Job::Scope);
+    }
+
+    fn clear_where(&mut self, app: &mut AppContext) {
+        self.cancel(app, Job::Scope);
+        self.where_text.clear();
+        self.where_applied = None;
+        self.where_requested = None;
+        self.where_error = None;
+        self.show_outside = false;
+        if let Some(e) = &mut self.editor {
+            e.set_scope(None);
+        }
+    }
+
+    fn view_options(&self) -> ViewOptions {
+        ViewOptions {
+            filter: self.filter.trim().to_lowercase(),
+            changed_only: self.changed_only,
+            outside: self.show_outside || self.where_applied.is_none(),
+        }
     }
 
     fn dirty_edits(&self) -> bool {
@@ -442,13 +633,26 @@ impl KeyRemapTab {
     ) {
         match (pending.job, result) {
             (Job::Load, Ok(RemapResponse::Loaded(load))) => {
-                let RemapLoad { candidates, target } = *load;
+                let RemapLoad {
+                    candidates,
+                    target,
+                    scope,
+                } = *load;
                 self.candidates = candidates;
                 self.error = None;
                 match target {
                     Some(t) => {
                         self.column = Some(t.target().column.clone());
-                        self.editor = Some(Editor::new(t));
+                        let mut editor = Editor::new(t);
+                        match scope {
+                            Some(Ok(keys)) => editor.set_scope(Some(keys)),
+                            Some(Err(err)) => {
+                                self.where_applied = None;
+                                self.where_error = Some(err);
+                            }
+                            None => self.where_applied = None,
+                        }
+                        self.editor = Some(editor);
                     }
                     None => {
                         self.editor = None;
@@ -467,6 +671,17 @@ impl KeyRemapTab {
             (Job::Load, Err(e)) => {
                 self.editor = None;
                 self.error = Some(e);
+            }
+            (Job::Scope, Ok(RemapResponse::Scoped(keys))) => {
+                self.where_applied = self.where_requested.take();
+                self.where_error = None;
+                if let Some(e) = &mut self.editor {
+                    e.set_scope(Some(keys));
+                }
+            }
+            (Job::Scope, Err(err)) => {
+                self.where_requested = None;
+                self.where_error = Some(err);
             }
             (Job::DryRun { version }, Ok(RemapResponse::Ran(r))) => {
                 if let Some(e) = &mut self.editor {
@@ -620,7 +835,24 @@ impl KeyRemapTab {
                 } else if v.changed > 0 {
                     chip(ui, "VALID", GREEN);
                 }
+                if self.where_applied.is_some() {
+                    chip(
+                        ui,
+                        &format!("WHERE: {} OF {}", e.scoped_rows(), e.target.rows.len()),
+                        PURPLE,
+                    )
+                    .on_hover_text("Rows matching the WHERE filter, of all rows");
+                }
             });
+        }
+        let mut where_action = None;
+        if self.editor.is_some() {
+            where_action = self.where_bar(ui, app);
+        }
+        match where_action {
+            Some(true) => self.apply_where(app),
+            Some(false) => self.clear_where(app),
+            None => {}
         }
         if let Some(c) = switch_column
             && let Some(t) = self.table.clone()
@@ -633,12 +865,86 @@ impl KeyRemapTab {
         }
     }
 
+    /// The `WHERE` filter row: `Some(true)` to apply, `Some(false)` to clear.
+    fn where_bar(&mut self, ui: &mut Ui, app: &AppContext) -> Option<bool> {
+        let mut action = None;
+        let locked = self.running_script();
+        let connected = app.connected().is_some();
+        let scoping = self.pending.iter().find(|p| p.job == Job::Scope);
+        let spinner = scoping.map(|p| fmt_duration(p.started.elapsed()));
+        let applied = self.where_applied.clone().unwrap_or_default();
+        let typed = self.where_text.trim().to_owned();
+        let stale = typed != applied && self.where_requested.as_deref() != Some(typed.as_str());
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("WHERE").strong().monospace())
+                .on_hover_text(
+                    "Optional: work on the rows matching a condition on this table, as in the \
+                     purge tool. It runs read only on the server; column names refer to the \
+                     table. Only the matching rows are listed, and Renumber / Shift change \
+                     nothing outside them. Every row still counts for the duplicate checks.",
+                );
+            let width = (ui.available_width() - 330.0).max(200.0);
+            let edit = ui.add_enabled(
+                !locked,
+                TextEdit::singleline(&mut self.where_text)
+                    .font(egui::TextStyle::Monospace)
+                    .hint_text("id >= 4 AND tenant = 1   (Enter to apply)")
+                    .desired_width(width),
+            );
+            if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                action = Some(true);
+            }
+            if ui
+                .add_enabled(!locked && connected, egui::Button::new("▶ Apply"))
+                .on_hover_text("List only the rows matching the condition")
+                .clicked()
+            {
+                action = Some(true);
+            }
+            if ui
+                .add_enabled(
+                    !locked && (self.where_applied.is_some() || !self.where_text.is_empty()),
+                    egui::Button::new("✖ Clear"),
+                )
+                .on_hover_text("Drop the filter and list every row (keeps the edits)")
+                .clicked()
+            {
+                action = Some(false);
+            }
+            if let Some(elapsed) = &spinner {
+                ui.spinner();
+                ui.label(RichText::new(format!("filtering… {elapsed}")).weak());
+            } else if stale && !(typed.is_empty() && applied.is_empty()) {
+                ui.label(RichText::new("not applied yet").color(AMBER))
+                    .on_hover_text(if applied.is_empty() {
+                        "Press Enter or Apply to filter the rows".to_owned()
+                    } else {
+                        format!("Applied: {applied}")
+                    });
+            }
+        });
+        if let Some(err) = &self.where_error {
+            ui.label(RichText::new(format!("⚠ {err}")).color(RED));
+        }
+        action
+    }
+
     // ---- UI: mapping editor ----------------------------------------------------------
 
     fn toolbar(&mut self, ui: &mut Ui) {
         let locked = self.running_script();
+        let opts = self.view_options();
+        let scoped = self.where_applied.is_some();
+        let id = self.id;
         let Some(e) = &mut self.editor else { return };
         let integer = e.spec.kind.is_integer();
+        let shown = e.view(&opts).len();
+        if let Some((a, b)) = &mut self.range {
+            let n = shown.max(1);
+            *a = (*a).clamp(1, n);
+            *b = (*b).clamp(*a, n);
+        }
+        let targets = e.targets(&opts, self.range);
         let mut edited = false;
         ui.add_enabled_ui(!locked, |ui| {
             ui.horizontal_wrapped(|ui| {
@@ -646,18 +952,25 @@ impl KeyRemapTab {
                     if ui
                         .button("Renumber sequentially")
                         .on_hover_text(
-                            "Give every row start, start + step, ... in the order of its \
-                             current value (3, 4, 5 becomes 1, 2, 3)",
+                            "Give the rows under \"Apply to\" start, start + step, ... in the \
+                             order of their current value (3, 4, 5 becomes 1, 2, 3)",
                         )
                         .on_disabled_hover_text("Integer columns only")
                         .clicked()
                     {
-                        match generator::renumber(&e.spec, &e.target.rows, self.start, self.step) {
+                        match generator::renumber(
+                            &e.spec,
+                            &e.target.rows,
+                            &targets,
+                            self.start,
+                            self.step,
+                        ) {
+                            Ok(values) if values.is_empty() => {
+                                self.helper_error = Some("No rows to apply to.".into());
+                            }
                             Ok(values) => {
-                                for (input, v) in e.inputs.iter_mut().zip(values) {
-                                    if let Some(v) = v {
-                                        *input = v;
-                                    }
+                                for (i, v) in values {
+                                    e.inputs[i] = v;
                                 }
                                 edited = true;
                                 self.helper_error = None;
@@ -672,20 +985,80 @@ impl KeyRemapTab {
                     ui.separator();
                     if ui
                         .button("Shift by")
-                        .on_hover_text("Add the offset to every new value")
+                        .on_hover_text(
+                            "Add the offset to the new values of the rows under \"Apply to\" \
+                             (+1 from row #4 on opens a gap at #4)",
+                        )
                         .on_disabled_hover_text("Integer columns only")
                         .clicked()
                     {
-                        e.inputs = generator::shift(&e.inputs, self.offset);
-                        edited = true;
-                        self.helper_error = None;
+                        if targets.is_empty() {
+                            self.helper_error = Some("No rows to apply to.".into());
+                        } else {
+                            generator::shift(&mut e.inputs, &targets, self.offset);
+                            edited = true;
+                            self.helper_error = None;
+                        }
                     }
                     ui.add(egui::DragValue::new(&mut self.offset).speed(1));
+                    ui.separator();
+                    ui.label("Apply to");
+                    let selected = match self.range {
+                        None if scoped => "shown rows in WHERE",
+                        None => "all shown rows",
+                        Some(_) => "rows # … to # …",
+                    };
+                    egui::ComboBox::from_id_salt(("remap-apply", id))
+                        .selected_text(selected)
+                        .show_ui(ui, |ui| {
+                            if ui
+                                .add(egui::Button::selectable(
+                                    self.range.is_none(),
+                                    "All shown rows",
+                                ))
+                                .clicked()
+                            {
+                                self.range = None;
+                            }
+                            if ui
+                                .add(egui::Button::selectable(
+                                    self.range.is_some(),
+                                    "Rows # … to # … (a range)",
+                                ))
+                                .clicked()
+                                && self.range.is_none()
+                            {
+                                self.range = Some((1, shown.max(1)));
+                            }
+                        })
+                        .response
+                        .on_hover_text(
+                            "The rows Renumber and Shift change: the rows listed (after the \
+                             WHERE filter, the text filter and Show changed only), or a range of \
+                             their # numbers. Right-click a row's # to start or end the range \
+                             there. Rows outside the WHERE filter are never changed.",
+                        );
+                    if let Some((a, b)) = &mut self.range {
+                        let n = shown.max(1);
+                        ui.label("#");
+                        ui.add(egui::DragValue::new(a).range(1..=n).speed(0.2));
+                        ui.label("to #");
+                        let lo = *a;
+                        ui.add(egui::DragValue::new(b).range(lo..=n).speed(0.2));
+                        if ui
+                            .small_button("end")
+                            .on_hover_text("Up to the last shown row")
+                            .clicked()
+                        {
+                            *b = n;
+                        }
+                    }
+                    ui.label(RichText::new(format!("({} row(s))", targets.len())).weak());
                 });
                 ui.separator();
                 if ui
                     .add_enabled(e.validation.changed > 0, egui::Button::new("↺ Reset All"))
-                    .on_hover_text("Set every new value back to the current value")
+                    .on_hover_text("Set every new value back to the current value (all rows)")
                     .clicked()
                 {
                     for (input, r) in e.inputs.iter_mut().zip(&e.target.rows) {
@@ -695,6 +1068,13 @@ impl KeyRemapTab {
                     self.helper_error = None;
                 }
                 ui.checkbox(&mut self.changed_only, "Show changed only");
+                if scoped {
+                    ui.checkbox(&mut self.show_outside, "Show rows outside WHERE")
+                        .on_hover_text(
+                            "List the other rows too (dimmed). The helpers still change only \
+                             the rows matching the filter.",
+                        );
+                }
                 ui.add(
                     TextEdit::singleline(&mut self.filter)
                         .hint_text("🔍 Filter rows")
@@ -713,35 +1093,69 @@ impl KeyRemapTab {
     fn mapping_table(&mut self, ui: &mut Ui) {
         let locked = self.running_script();
         let id = self.id;
-        let filter = self.filter.trim().to_lowercase();
-        let changed_only = self.changed_only;
+        let opts = self.view_options();
+        let range = self.range;
         let Some(e) = &mut self.editor else { return };
-        let key = (e.version, filter.clone(), changed_only);
-        if e.view.as_ref().map(|(k, _)| k) != Some(&key) {
-            let rows: Vec<usize> = (0..e.target.rows.len())
-                .filter(|&i| !changed_only || e.validation.rows[i].changed)
-                .filter(|&i| {
-                    if filter.is_empty() {
-                        return true;
-                    }
-                    let r = &e.target.rows[i];
-                    r.value
-                        .iter()
-                        .chain(r.context.iter().flatten())
-                        .chain(std::iter::once(&e.inputs[i]))
-                        .any(|s| s.to_lowercase().contains(&filter))
-                })
-                .collect();
-            e.view = Some((key, rows));
+        let view = e.view(&opts).to_vec();
+        let (range_lo, range_hi) = range.unwrap_or((0, 0));
+        let hidden_errors = e.validation.errors
+            - view
+                .iter()
+                .filter(|&&i| e.validation.rows[i].error.is_some())
+                .count();
+        let mut reveal = false;
+        if hidden_errors > 0 {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "⚠ {hidden_errors} invalid row(s) are not listed (filtered out)."
+                    ))
+                    .color(RED),
+                );
+                if ui.small_button("Show them").clicked() {
+                    reveal = true;
+                }
+            });
         }
-        let view = e.view.as_ref().map(|(_, v)| v.clone()).unwrap_or_default();
+        let mut range_action = None;
         if view.is_empty() {
             ui.label(RichText::new("No rows to show.").weak());
-            return;
+        } else {
+            range_action = Self::mapping_rows(ui, e, &view, locked, id, (range_lo, range_hi));
         }
+        if reveal {
+            self.filter.clear();
+            self.changed_only = false;
+            self.show_outside = true;
+        }
+        if let Some(a) = range_action {
+            let n = view.len().max(1);
+            self.range = match (a, self.range) {
+                (RangeAction::All, _) => None,
+                (RangeAction::From(p), _) => Some((p, n)),
+                (RangeAction::To(p), Some((from, _))) => Some((from.min(p), p)),
+                (RangeAction::To(p), None) => Some((1, p)),
+                (RangeAction::Only(p), _) => Some((p, p)),
+            };
+        }
+    }
+
+    /// The mapping table's rows; returns a range picked from a row's `#`
+    /// context menu.
+    fn mapping_rows(
+        ui: &mut Ui,
+        e: &mut Editor,
+        view: &[usize],
+        locked: bool,
+        id: TabId,
+        (range_lo, range_hi): (usize, usize),
+    ) -> Option<RangeAction> {
         let dark = ui.visuals().dark_mode;
         let error_tint = RED.gamma_multiply(if dark { 0.18 } else { 0.12 });
         let changed_tint = AMBER.gamma_multiply(if dark { 0.22 } else { 0.18 });
+        let range_tint = BLUE.gamma_multiply(if dark { 0.35 } else { 0.25 });
+        let outside_tint = GREY.gamma_multiply(if dark { 0.15 } else { 0.12 });
+        let mut range_action = None;
         let mut edited = false;
         let context = e.target.context_names.clone();
         let mut builder = TableBuilder::new(ui)
@@ -751,6 +1165,7 @@ impl KeyRemapTab {
             .cell_layout(Layout::left_to_right(Align::Center))
             .auto_shrink([false, false])
             .min_scrolled_height(0.0)
+            .column(Column::initial(52.0).at_least(36.0))
             .column(Column::initial(140.0).at_least(60.0).clip(true))
             .column(Column::initial(170.0).at_least(80.0));
         for _ in &context {
@@ -761,6 +1176,12 @@ impl KeyRemapTab {
             .column(Column::remainder().at_least(120.0).clip(true));
         builder
             .header(26.0, |mut header| {
+                header.col(|ui| {
+                    ui.strong("#").on_hover_text(
+                        "Position in the list. Right-click a row's # to make Renumber / Shift \
+                         apply from or up to that row.",
+                    );
+                });
                 header.col(|ui| {
                     ui.strong("Current Value");
                 });
@@ -784,15 +1205,47 @@ impl KeyRemapTab {
             })
             .body(|body| {
                 body.rows(ROW_HEIGHT, view.len(), |mut row| {
+                    let pos = row.index() + 1;
                     let i = view[row.index()];
+                    let inside = e.in_scope(i);
                     let r = &e.target.rows[i];
                     let check = &e.validation.rows[i];
                     let bad = check.error.is_some();
                     let paint = |ui: &mut Ui| {
                         if bad {
                             ui.painter().rect_filled(ui.max_rect(), 0.0, error_tint);
+                        } else if !inside {
+                            ui.painter().rect_filled(ui.max_rect(), 0.0, outside_tint);
                         }
                     };
+                    row.col(|ui| {
+                        paint(ui);
+                        if inside && (range_lo..=range_hi).contains(&pos) {
+                            ui.painter().rect_filled(ui.max_rect(), 0.0, range_tint);
+                        }
+                        let number = RichText::new(pos.to_string()).monospace();
+                        let response = ui.add(
+                            egui::Label::new(if inside {
+                                number.weak()
+                            } else {
+                                number.weak().italics()
+                            })
+                            .sense(egui::Sense::click()),
+                        );
+                        response.context_menu(|ui| {
+                            for (text, action) in [
+                                ("Apply helpers from this row on", RangeAction::From(pos)),
+                                ("Apply helpers up to this row", RangeAction::To(pos)),
+                                ("Apply helpers to this row only", RangeAction::Only(pos)),
+                                ("Apply helpers to all shown rows", RangeAction::All),
+                            ] {
+                                if ui.button(text).clicked() {
+                                    range_action = Some(action);
+                                    ui.close();
+                                }
+                            }
+                        });
+                    });
                     row.col(|ui| {
                         paint(ui);
                         match &r.value {
@@ -872,6 +1325,11 @@ impl KeyRemapTab {
                                 ))
                                 .color(AMBER),
                             );
+                        } else if !inside {
+                            ui.label(RichText::new("outside WHERE").small().weak())
+                                .on_hover_text(
+                                    "Doesn't match the WHERE filter; the helpers skip it",
+                                );
                         }
                     });
                 });
@@ -879,6 +1337,7 @@ impl KeyRemapTab {
         if edited {
             e.edited();
         }
+        range_action
     }
 
     // ---- UI: impact panel ---------------------------------------------------------------
@@ -1322,10 +1781,30 @@ impl KeyRemapTab {
         }
         if let Some(v) = action.strip_prefix("shift=") {
             self.offset = v.parse().unwrap_or(-1);
+            let (opts, range) = (self.view_options(), self.range);
             if let Some(e) = &mut self.editor {
-                e.inputs = generator::shift(&e.inputs, self.offset);
+                let targets = e.targets(&opts, range);
+                generator::shift(&mut e.inputs, &targets, self.offset);
                 e.edited();
             }
+            return;
+        }
+        // `where=COND` (no commas: they separate the actions).
+        if let Some(c) = action.strip_prefix("where=") {
+            self.where_text = c.to_owned();
+            self.apply_where(app);
+            return;
+        }
+        // `range=FROM:TO`, `range=FROM:` (to the end) or `range=` (all rows).
+        if let Some(v) = action.strip_prefix("range=") {
+            let shown = match (self.view_options(), &mut self.editor) {
+                (o, Some(e)) => e.view(&o).len(),
+                _ => 0,
+            };
+            self.range = v.split_once(':').and_then(|(a, b)| {
+                let a = a.parse().ok()?;
+                Some((a, b.parse().unwrap_or(shown)))
+            });
             return;
         }
         if let Some(v) = action.strip_prefix("set=")
@@ -1339,19 +1818,25 @@ impl KeyRemapTab {
         }
         match action {
             "renumber" => {
-                if let Some(e) = &mut self.editor
-                    && let Ok(values) =
-                        generator::renumber(&e.spec, &e.target.rows, self.start, self.step)
-                {
-                    for (input, v) in e.inputs.iter_mut().zip(values) {
-                        if let Some(v) = v {
-                            *input = v;
+                let (opts, range) = (self.view_options(), self.range);
+                if let Some(e) = &mut self.editor {
+                    let targets = e.targets(&opts, range);
+                    if let Ok(values) = generator::renumber(
+                        &e.spec,
+                        &e.target.rows,
+                        &targets,
+                        self.start,
+                        self.step,
+                    ) {
+                        for (i, v) in values {
+                            e.inputs[i] = v;
                         }
+                        e.edited();
                     }
-                    e.edited();
                 }
             }
             "changed" => self.changed_only = !self.changed_only,
+            "outside" => self.show_outside = !self.show_outside,
             "script" => self.drawer = Drawer::Script,
             "dryrun" => {
                 self.ensure_script(app);
@@ -1741,6 +2226,7 @@ impl ToolTab for KeyRemapTab {
             ConnectionChange::Disconnected => {
                 let executing = self.holds_session();
                 self.pending.clear();
+                self.where_requested = None;
                 if executing && let Some(x) = &mut self.executed {
                     x.result.error = Some(
                         "The connection closed while the remap was running. Unless COMMIT had \
@@ -1761,6 +2247,12 @@ impl ToolTab for KeyRemapTab {
                 self.executed = None;
                 self.confirm = None;
                 self.switch = None;
+                self.where_text.clear();
+                self.where_applied = None;
+                self.where_requested = None;
+                self.where_error = None;
+                self.show_outside = false;
+                self.range = None;
             }
         }
     }
@@ -1820,6 +2312,10 @@ mod tests {
     use crate::model::remap::{ParentRow, RemapColumn, ValueKind};
 
     fn target() -> RemapTarget {
+        target_with(&["3", "4"])
+    }
+
+    fn target_with(values: &[&str]) -> RemapTarget {
         let col = |table: &str, name: &str, oid: u32, depth: usize| RemapColumn {
             oid,
             schema: "s".into(),
@@ -1844,7 +2340,7 @@ mod tests {
             schema: "s".into(),
             table: "t".into(),
             columns: vec![col("t", "id", 1, 0), col("c", "t_id", 2, 1)],
-            rows: ["3", "4"]
+            rows: values
                 .iter()
                 .map(|v| ParentRow {
                     value: Some((*v).into()),
@@ -1869,6 +2365,44 @@ mod tests {
         e.edited();
         let w = editor_warnings(&e.target, &e.validation, TmpStrategy::BelowMin, true);
         assert_eq!(w[0].severity, Severity::Blocker);
+    }
+
+    #[test]
+    fn helpers_target_the_shown_rows_inside_the_filter() {
+        let mut e = Editor::new(target_with(&["1", "2", "3", "4", "5", "6"]));
+        let opts = |outside: bool, filter: &str| ViewOptions {
+            filter: filter.into(),
+            changed_only: false,
+            outside,
+        };
+        assert_eq!(e.targets(&opts(false, ""), None), [0, 1, 2, 3, 4, 5]);
+        // Rows #4.. of the list: open a gap at 4.
+        let gap = e.targets(&opts(false, ""), Some((4, 6)));
+        assert_eq!(gap, [3, 4, 5]);
+        generator::shift(&mut e.inputs, &gap, 1);
+        e.edited();
+        assert!(e.validation.ok());
+        assert_eq!(e.inputs, ["1", "2", "3", "5", "6", "7"]);
+
+        // WHERE id >= 4 matches the last three rows.
+        e.set_scope(Some(vec!["4".into(), "5".into(), "6".into()]));
+        assert_eq!(e.scoped_rows(), 3);
+        assert_eq!(e.view(&opts(false, "")), [3, 4, 5]);
+        // Positions count in the list shown: #2..#3 are rows 5 and 6.
+        assert_eq!(e.targets(&opts(false, ""), Some((2, 3))), [4, 5]);
+        // Listing the rows outside the filter never makes them targets.
+        assert_eq!(e.view(&opts(true, "")).len(), 6);
+        assert_eq!(e.targets(&opts(true, ""), Some((1, 6))), [3, 4, 5]);
+        assert_eq!(
+            e.targets(&opts(true, ""), Some((1, 2))),
+            Vec::<usize>::new()
+        );
+        // The text filter narrows further (it also matches new values).
+        assert_eq!(e.targets(&opts(false, "6"), None), [4, 5]);
+        // A range past the end is clamped.
+        assert_eq!(e.targets(&opts(false, ""), Some((3, 99))), [5]);
+        e.set_scope(None);
+        assert_eq!(e.view(&opts(false, "")).len(), 6);
     }
 
     #[test]
